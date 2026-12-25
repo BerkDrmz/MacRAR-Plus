@@ -46,6 +46,25 @@ enum FileCategory: String, CaseIterable {
     }
 }
 
+/// A filter can match a folder even when some or all of its children are hidden.
+/// Pass only file paths to the engine so a match never expands to a whole subtree.
+struct MatchingFiles {
+    private(set) var paths: [String] = []
+    private(set) var size: Int64 = 0
+
+    init(_ rows: [Node]) {
+        for row in rows where !row.isDir {
+            paths.append(row.path)
+            size += row.totalSize
+        }
+    }
+
+    var countLabel: String {
+        let count = paths.count
+        return P("\(count) eşleşen dosya", count == 1 ? "1 matching file" : "\(count) matching files")
+    }
+}
+
 final class WorkspaceModel: ObservableObject {
     @Published var info: ArchiveInfo?
     @Published var category: FileCategory = .all
@@ -65,16 +84,31 @@ final class WorkspaceModel: ObservableObject {
     @Published var loading = false
     @Published var compressingSelection = false
     @Published var loadName = ""
-    @Published var hasMatches = true
+    @Published var matches: MatchingFiles?
+    @Published var searchPending = false
     var open: () -> Void = {}
     var create: () -> Void = {}
     var preview: () -> Void = {}
     var extractSelected: () -> Void = {}
     var compressSelected: () -> Void = {}
     var extractAll: () -> Void = {}
+    var extractMatches: () -> Void = {}
+    var clearFilter: () -> Void = {}
     var filter: (FileCategory) -> Void = { _ in }
     var openPath: (String) -> Void = { _ in }
     var dropped: ([String]) -> Void = { _ in }
+
+    var canExtract: Bool {
+        guard info != nil, !loading, !searchPending else { return false }
+        return selectionCount > 0 || matches?.paths.isEmpty != true
+    }
+
+    func extractCurrent() {
+        guard canExtract else { return }
+        if selectionCount > 0 { extractSelected() }
+        else if matches != nil { extractMatches() }
+        else { extractAll() }
+    }
 
     func update(_ info: ArchiveInfo?) {
         // Compute once per listing, before publishing it. Selection changes
@@ -104,6 +138,12 @@ struct ArchiveHeader: View {
                 }
             }
             Spacer(minLength: 12)
+            if model.matches != nil {
+                Button(action: model.clearFilter) {
+                    Label(P("Temizle", "Clear"), systemImage: "xmark.circle.fill")
+                }.buttonStyle(.borderless).fixedSize()
+                    .help(P("Aramayı ve filtreleri temizle", "Clear search and filters") + " (⇧⌘F)")
+            }
             Menu {
                 ForEach(FileCategory.allCases, id: \.self) { category in
                     Button { model.filter(category) } label: {
@@ -121,12 +161,29 @@ struct ArchiveHeader: View {
 
 struct ArchiveActions: View {
     @ObservedObject var model: WorkspaceModel
+    private var showingMatches: Bool { model.selectionCount == 0 && model.matches != nil }
+    private var summary: String {
+        if model.selectionCount == 1 { return P("1 öğe seçili", "1 item selected") }
+        if model.selectionCount > 1 { return "\(model.selectionCount) " + P("öğe seçili", "items selected") }
+        return model.matches?.countLabel ?? P("Tüm dosyalar", "All files")
+    }
+    private var detail: String {
+        if model.selectionCount > 0 { return Fmt.size(model.selectedSize) }
+        if let matches = model.matches {
+            return matches.paths.isEmpty ? P("Filtreyi temizle · ⇧⌘F", "Clear filters · ⇧⌘F") : Fmt.size(matches.size)
+        }
+        return P("Bir dosya seç veya tümünü çıkart", "Select a file or extract everything")
+    }
+    private var extractHelp: String {
+        if showingMatches { return P("Yalnızca eşleşen dosyaları klasör yapısıyla çıkart", "Extract only matching files, keeping their folders") }
+        return model.selectionCount > 0 ? P("Seçilenleri istediğin klasöre çıkart", "Extract selected items to a folder") : P("Tüm dosyaları istediğin klasöre çıkart", "Extract all files to a folder")
+    }
     var body: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(model.selectionCount > 0 ? "\(model.selectionCount) " + P("öğe seçili", "items selected") : P("Tüm dosyalar", "All files"))
+                Text(summary)
                     .font(.system(size: 12, weight: .medium)).lineLimit(1)
-                Text(model.selectionCount > 0 ? Fmt.size(model.selectedSize) : P("Bir dosya seç veya tümünü çıkart", "Select a file or extract everything"))
+                Text(detail)
                     .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 8)
@@ -135,10 +192,10 @@ struct ArchiveActions: View {
             Button { if model.selectionCount > 0 { model.compressSelected() } else { model.create() } } label: {
                 Label(model.selectionCount > 0 ? P("Sıkıştır…", "Compress…") : P("Yeni arşiv…", "New archive…"), systemImage: "doc.zipper")
             }.buttonStyle(.bordered).disabled(model.compressingSelection)
-            Button { if model.selectionCount > 0 { model.extractSelected() } else { model.extractAll() } } label: {
-                Label(P("Çıkart…", "Extract…"), systemImage: "arrow.down.to.line")
-            }.buttonStyle(.borderedProminent)
-                .help(model.selectionCount > 0 ? P("Seçilenleri istediğin klasöre çıkart", "Extract selected items to a folder") : P("Tüm dosyaları istediğin klasöre çıkart", "Extract all files to a folder"))
+            Button(action: model.extractCurrent) {
+                Label(showingMatches ? P("Eşleşenleri çıkart…", "Extract matches…") : P("Çıkart…", "Extract…"), systemImage: "arrow.down.to.line")
+            }.buttonStyle(.borderedProminent).fixedSize()
+                .disabled(!model.canExtract).help(extractHelp)
         }.controlSize(.large).padding(.horizontal, 18).frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(nsColor: .windowBackgroundColor)).disabled(model.loading || model.info == nil)
     }

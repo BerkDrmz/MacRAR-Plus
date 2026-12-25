@@ -109,16 +109,41 @@ enum ArchiveSafety {
         }) else { throw ArchiveSafetyError(message: P("Seçilmemiş arşiv içeriği değişti; asıl arşiv korundu.", "Unselected archive contents changed; original archive preserved.")) }
     }
 
+    /// Look up the entry and its exact parent paths instead of comparing
+    /// every archive entry against every file in a large filtered selection.
+    static func isSelected(_ path: String, in selected: Set<String>) -> Bool {
+        if selected.contains(path) { return true }
+        var prefix = path[...]
+        while let slash = prefix.lastIndex(of: "/") {
+            prefix = prefix[..<slash]
+            if selected.contains(String(prefix)) { return true }
+        }
+        return false
+    }
+
     static func selectedEntries(_ info: ArchiveInfo, names: [String]?) -> [ArchiveEntry] {
         guard let names else { return info.entries }
-        return info.entries.filter { entry in names.contains { entry.name == $0 || entry.name.hasPrefix($0 + "/") } }
+        let selected = Set(names)
+        return info.entries.filter { isSelected($0.name, in: selected) }
     }
 
     static func validateSelection(_ info: ArchiveInfo, names: [String]?) throws {
         guard let names else { return }
-        guard !names.isEmpty, names.allSatisfy({ name in
-            info.entries.contains { $0.name == name || $0.name.hasPrefix(name + "/") }
-        }) else { throw ArchiveSafetyError(message: P("Seçilen yol arşivde bulunamadı. Listeyi yeniden yükleyin.", "The selected path was not found in the archive. Reload the listing.")) }
+        var missing = Set(names)
+        for entry in info.entries {
+            missing.remove(entry.name)
+            if missing.isEmpty { break }
+            // Implicit folders can be selected even without their own record.
+            var prefix = entry.name[...]
+            while let slash = prefix.lastIndex(of: "/") {
+                prefix = prefix[..<slash]
+                missing.remove(String(prefix))
+            }
+            if missing.isEmpty { break }
+        }
+        guard !names.isEmpty, missing.isEmpty else {
+            throw ArchiveSafetyError(message: P("Seçilen yol arşivde bulunamadı. Listeyi yeniden yükleyin.", "The selected path was not found in the archive. Reload the listing."))
+        }
     }
 
     static func validateDestination(_ destination: String, entries: [ArchiveEntry], cancelled: () -> Bool = { false }) throws {

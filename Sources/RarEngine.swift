@@ -107,19 +107,8 @@ typealias Stage = (tool: RarTool, args: [String])
 // MARK: - Biçim bilgisi
 
 enum Formats {
-    /// Uygulamanın açabildiği uzantılar
-    static let openable: Set<String> = [
-        "rar", "zip", "7z", "tar", "gz", "tgz", "bz2", "tbz", "tbz2", "xz", "txz", "zst", "tzst", "lz4", "lzma", "tlz", "z",
-        "cab", "arj", "lzh", "lha", "cpio", "iso", "wim", "swm", "esd", "deb", "rpm", "jar", "war", "ear", "apk", "ipa",
-        "xpi", "crx", "nupkg", "msi", "chm", "udf", "vhd", "vhdx", "vmdk", "qcow2", "squashfs", "cramfs", "ext", "ext2", "ext3", "ext4",
-        "hfs", "hfsx", "dmg", "xar", "pkg", "ar", "a", "lib", "zipx", "br", "001", "lz", "uue", "bzip2", "gzip", "sfx",
-    ]
-
-    static func isArchive(_ path: String) -> Bool {
-        let ext = (path as NSString).pathExtension.lowercased()
-        if openable.contains(ext) || ext.range(of: #"^\d{3,}$"#, options: .regularExpression) != nil { return true }
-        return ext.range(of: #"^r\d\d$"#, options: .regularExpression) != nil
-    }
+    static let openable = ArchiveNames.openable
+    static func isArchive(_ path: String) -> Bool { ArchiveNames.isArchive(path) }
 
     static func firstVolume(_ path: String) -> String {
         let ns = path as NSString

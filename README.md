@@ -1,16 +1,20 @@
 # MacRAR Plus
 
-**2.3.2:** [Feature and verification notes](docs/plus/2.3.2.tr.md). Includes compatibility with the older Swift compiler on macOS 14. A simpler workspace with Preview, Compress and Extract actions, optional file details, a compact type filter, and an uncluttered compression form. Archive map, inventories, advanced search and Finder actions remain available.
+**[MacRAR Plus 2.4.0](https://github.com/BerkDrmz/MacRAR-Plus/releases/tag/v2.4.0)** adds direct Finder commands for ZIP, RAR and extraction. Inside the app, [filtered extraction](docs/plus/2.4.0.tr.md) lets you search for `ext:pdf` or choose a file type, check the total size and click **Extract matches…** to keep the folder structure.
 
 An enhanced native macOS archive workspace. Original source copyright notices and the MIT license are preserved in [LICENSE](LICENSE). See [Türkçe kullanım ve teknik notlar](README.tr.md) for complete setup, behavior and limitations.
 
 MacRAR Plus developer: [BerkDrmz](https://github.com/BerkDrmz).
 
-**2.3.2** targets Apple Silicon/macOS 13+. Download the ZIP or DMG from [GitHub Releases](https://github.com/BerkDrmz/MacRAR-Plus/releases/tag/v2.3.2). `./package.sh` produces the same package formats in `dist/`.
+Requires Apple Silicon and macOS 13 or later. Run `./build.sh` and `./package.sh` to prepare a local ZIP and DMG in `dist/`. Published builds are available from [GitHub Releases](https://github.com/BerkDrmz/MacRAR-Plus/releases).
+
+Choose **MacRAR Plus → Finder Context Menu…** to check or enable the Finder extension. Right-click files or folders to create ZIP and RAR archives or choose compression settings. Right-click archives to extract in place, into named folders, or to a chosen destination, or to test integrity. **Set as Default for ZIP Files** changes the ZIP association independently. Existing Quick Actions remain available.
 
 Use **Tools → Archive map** (⇧⌘M) to find the largest files, type totals and duplicate candidates without extracting the archive. Candidate groups match size and CRC32; they do not prove identical contents and never delete files automatically. **Locate** selects the file in the archive. The map shows up to 50 files/types/groups, and 20 members per group, while totals cover the complete archive.
 
 Search supports `"annual report" -backup ext:pdf type:file encrypted:no`, `size>10MB`, `after:2026-01-01` and `before:2026-12-31`. Wildcards remain literal. **Tools → Search guide** explains the syntax, with ready-made searches for large, empty and encrypted files. **⇧⌘F** clears search and category filters.
+
+The bottom **Extract…** button prioritizes selected items. Selecting a folder includes its entire contents. Without a selection, a filter extracts just the matching files. If only folders match, select a folder to include its contents. **File → Extract entire archive…** (⇧⌘E) works with or without a filter.
 
 **File → Export file list as CSV/JSON** exports selected items and all contents of selected folders, or the matching listing records when nothing is selected. CSV protects formula-like text; JSON keeps exact names. Export cannot overwrite the source archive or its known volumes. **Edit** offers name/path copying; **File** can reveal the archive in Finder.
 

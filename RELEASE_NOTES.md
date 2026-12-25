@@ -1,3 +1,9 @@
+# MacRAR Plus 2.4.0
+
+The new Finder extension puts ZIP, RAR and custom compression commands directly on the context menu. Archives get extraction destinations and integrity testing. The app menu includes extension management and a ZIP-only default setting.
+
+Search and file-type filters now show the matching file count and total size. **Extract matches…** preserves relative paths and skips hidden children of matching folders. Explicit selections take priority in the action bar. Press ⇧⌘E to extract the entire archive. The name column adapts to the window width, and large selections use exact path and parent lookups. Build 14.
+
 # MacRAR Plus 2.3.2
 
 Splits the archive map into smaller SwiftUI view properties and isolates string expressions, fixing the older Swift compiler's type-checking timeout on the GitHub macOS 14 runner. Keeps the same interface and archive behavior as 2.3.1. Build 13.

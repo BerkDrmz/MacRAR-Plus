@@ -24,6 +24,7 @@ echo "▸ İmzalanıyor: $IDENTITY"
 for bin in rar unrar default.sfx 7zz; do
   codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP/Contents/Resources/$bin"
 done
+codesign --force --options runtime --timestamp --entitlements FinderExtension/Finder.entitlements --sign "$IDENTITY" "$APP/Contents/PlugIns/MacRARFinder.appex"
 codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 echo "▸ Notarize için paketleniyor"

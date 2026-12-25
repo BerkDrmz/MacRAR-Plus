@@ -223,9 +223,8 @@ enum Ops {
     static func needsPassword(info: ArchiveInfo, names: [String]?) -> Bool {
         if info.headersEncrypted { return true }
         guard let names else { return info.hasEncryptedFiles }
-        return info.entries.contains { e in
-            e.encrypted && names.contains { n in e.name == n || e.name.hasPrefix(n + "/") }
-        }
+        let selected = Set(names)
+        return info.entries.contains { $0.encrypted && ArchiveSafety.isSelected($0.name, in: selected) }
     }
 
     enum OverwriteArg { case overwrite, rename, skip }
@@ -797,15 +796,8 @@ enum Ops {
     // MARK: Hedef klasör yardımcıları
 
     static func folderNamedAfterArchive(_ archive: String) -> String {
+        let base = ArchiveNames.folderName(for: archive)
         let ns = archive as NSString
-        var base = (ns.deletingPathExtension as NSString).lastPathComponent
-        // çok parçalı arşivlerde "ad.part1" → "ad", "ad.7z.001" → "ad"
-        if let r = base.range(of: #"\.part\d+$"#, options: [.regularExpression, .caseInsensitive]) { base.removeSubrange(r) }
-        if ns.pathExtension.range(of: #"^\d{3,}$"#, options: .regularExpression) != nil {
-            base = (base as NSString).deletingPathExtension
-        }
-        // ad.tar.gz → ad
-        if base.lowercased().hasSuffix(".tar") { base = String(base.dropLast(4)) }
         return (ns.deletingLastPathComponent as NSString).appendingPathComponent(base)
     }
 

@@ -14,6 +14,7 @@ enum QuickActions {
         Action(name: PlusText("MacRAR Plus • Klasöre Çıkart"), flag: "--extract-folder", icon: "NSActionTemplate"),
         Action(name: PlusText("MacRAR Plus • Şuraya Çıkart…"), flag: "--extract-to", icon: "NSActionTemplate"),
         Action(name: PlusText("MacRAR Plus • Test Et"), flag: "--test", icon: "NSActionTemplate"),
+        Action(name: P("MacRAR Plus ile ZIP Yap", "Create ZIP with MacRAR Plus"), flag: "--compress-zip", icon: "NSActionTemplate"),
         Action(name: PlusText("MacRAR Plus • Sıkıştır (RAR)"), flag: "--compress", icon: "NSActionTemplate"),
         Action(name: P("MacRAR Plus • Sıkıştır…", "MacRAR Plus • Compress…"), flag: "--compress-dialog", icon: "NSActionTemplate"),
     ]

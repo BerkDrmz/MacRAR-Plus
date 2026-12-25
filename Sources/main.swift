@@ -18,6 +18,7 @@ if let flagIndex = args.firstIndex(where: { $0.hasPrefix("--") }) {
     case "--extract-folder":   delegate.pendingCommand = .extractFolder(paths)
     case "--extract-to":       delegate.pendingCommand = .extractTo(paths)
     case "--test":             delegate.pendingCommand = .test(paths)
+    case "--compress-zip":     delegate.pendingCommand = .compress(paths, format: .zip)
     case "--compress":         delegate.pendingCommand = .compress(paths)
     case "--compress-dialog":  delegate.pendingCommand = .compressDialog(paths)
     case "--set-default":      delegate.pendingCommand = .setDefault

@@ -44,6 +44,7 @@ func runWorkspaceFeatureRegressions(root: URL) throws {
     }
     check(unicodeOK, "Selected Unicode archive member extracts through the asynchronous preview path")
     check(try Data(contentsOf: unicodeDestination.appendingPathComponent(unicodeName)) == Data(contentsOf: root.appendingPathComponent(unicodeName)), "Selected Unicode member retains its exact bytes")
+    try runFilteredExtractionChecks(info: selectionInfo, root: root)
     guard case .ok(let unicodeTar) = RarRunner.list(root.appendingPathComponent("bundle.tar.gz").path, password: nil) else { fatalError("Unicode pipeline fixture failed") }
     let tarMember = unicodeTar.entries.first { $0.name.hasSuffix("rehberi.md") }!.name
     let tarOutput = root.appendingPathComponent("unicode-pipeline-output")

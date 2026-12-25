@@ -1,16 +1,29 @@
 import AppKit
 import UniformTypeIdentifiers
 import SwiftUI
+import FinderSync
 
 enum Command {
     case extractHere([String])
     case extractFolder([String])
     case extractTo([String])
     case test([String])
-    case compress([String])
+    case compress([String], format: ArchiveFormat = .rar5)
     case compressDialog([String])
     case setDefault
     case installQuickActions
+
+    init(finder action: FinderAction, files: [String]) {
+        switch action {
+        case .zip: self = .compress(files, format: .zip)
+        case .rar: self = .compress(files, format: .rar5)
+        case .compress: self = .compressDialog(files)
+        case .here: self = .extractHere(files)
+        case .folder: self = .extractFolder(files)
+        case .choose: self = .extractTo(files)
+        case .test: self = .test(files)
+        }
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -47,6 +60,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             handleOpen(files)
         }
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func application(_ sender: NSApplication, open urls: [URL]) {
+        if urls.count == 1, let url = urls.first, !url.isFileURL {
+            // A Finder action always uses a fresh instance. A URL cannot
+            // terminate or replace an already running document session.
+            guard !launched, pendingCommand == nil, pendingFiles.isEmpty,
+                  let request = FinderRequest.consumeLink(url) else { return }
+            pendingCommand = Command(finder: request.action, files: request.paths)
+        } else if !urls.isEmpty && urls.allSatisfy(\.isFileURL) {
+            application(sender, openFiles: urls.map { $0.path })
+        }
     }
 
     func application(_ sender: NSApplication, openFiles filenames: [String]) {
@@ -191,10 +216,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             processArchives(list, dest: { _ in d })
         case .test(let a):
             testArchives(Self.dedupeVolumes(a))
-        case .compress(let items):
+        case .compress(let items, let format):
             let existing = items.filter { FileManager.default.fileExists(atPath: $0) }
             guard !existing.isEmpty else { NSApp.terminate(nil); return }
-            var opts = CompressOptions(archivePath: CompressOptions.defaultArchivePath(for: existing, format: .rar5), format: .rar5)
+            var opts = CompressOptions(archivePath: CompressOptions.defaultArchivePath(for: existing, format: format), format: format)
             // Hata ayıklama: MACRAR_DEBUG_FORMAT=zip|7z|tar.gz… ve MACRAR_DEBUG_PASSWORD ile biçim/şifre seçimi
             if let f = ProcessInfo.processInfo.environment["MACRAR_DEBUG_FORMAT"],
                let fmt = ArchiveFormat.allCases.first(where: { $0.ext == f }) {
@@ -320,6 +345,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc func makeDefaultForZIP(_ sender: Any?) {
+        setDefaultHandler(extensions: ["zip"]) { error in
+            if let error {
+                Dialogs.error(L("Varsayılan uygulama ayarlanamadı"), error.localizedDescription)
+            } else {
+                Dialogs.info(L("Tamam"), P("ZIP dosyaları artık MacRAR Plus ile açılacak.", "ZIP files will now open in MacRAR Plus."))
+            }
+        }
+    }
+
     @objc func makeDefault(_ sender: Any?) {
         setDefaultHandler { err in
             if let err {
@@ -327,6 +362,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 Dialogs.info(L("Tamam"), L("MacRAR artık .rar dosyaları için varsayılan uygulama."))
             }
+        }
+    }
+
+    @objc func finderMenuSettings(_ sender: Any?) {
+        let enabled = FIFinderSyncController.isExtensionEnabled
+        let alert = NSAlert()
+        alert.messageText = enabled ? P("Finder sağ tık menüsü açık", "Finder context menu enabled")
+                                    : P("Finder sağ tık menüsünü aç", "Enable the Finder context menu")
+        alert.informativeText = enabled
+            ? P("Bir dosyaya veya klasöre sağ tıklayarak ZIP ya da RAR oluşturabilirsin. Arşivlerde çıkartma ve test seçenekleri görünür.",
+                "Right-click files or folders to create ZIP or RAR archives. Right-click archives to extract or test them.")
+            : P("Finder genişletmelerinde MacRAR Plus’ı aç. Ardından dosyaya, klasöre veya arşive sağ tıkla.",
+                "Turn on MacRAR Plus in Finder Extensions, then right-click a file, folder or archive.")
+        alert.addButton(withTitle: P("Genişletmeleri Aç", "Manage Extensions"))
+        alert.addButton(withTitle: L("Tamam"))
+        if alert.runModal() == .alertFirstButtonReturn {
+            FIFinderSyncController.showExtensionManagementInterface()
         }
     }
 
@@ -391,8 +443,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let app = NSMenu()
         app.addItem(withTitle: PlusText("MacRAR Hakkında"), action: #selector(showAbout(_:)), keyEquivalent: "")
         app.addItem(.separator())
+        app.addItem(withTitle: P("ZIP Dosyaları İçin Varsayılan Yap", "Set as Default for ZIP Files"), action: #selector(makeDefaultForZIP(_:)), keyEquivalent: "")
         app.addItem(withTitle: L("RAR Dosyaları İçin Varsayılan Uygulama Yap"), action: #selector(makeDefault(_:)), keyEquivalent: "")
         app.addItem(withTitle: L("Tüm Arşivler (ZIP, 7z, TAR…) İçin Varsayılan Yap"), action: #selector(makeDefaultForAll(_:)), keyEquivalent: "")
+        app.addItem(withTitle: P("Finder sağ tık menüsü…", "Finder Context Menu…"), action: #selector(finderMenuSettings(_:)), keyEquivalent: "")
         app.addItem(withTitle: L("Finder Hızlı Eylemlerini (Yeniden) Yükle"), action: #selector(installQuickActionsAction(_:)), keyEquivalent: "")
         app.addItem(withTitle: P("Kaynak kullanımı…", "Resource usage…"), action: #selector(energySettings(_:)), keyEquivalent: ",")
         app.addItem(.separator())
@@ -414,8 +468,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         file.addItem(withTitle: L("Buraya Çıkart"), action: #selector(ArchiveWindowController.extractHere(_:)), keyEquivalent: "e")
         let ef = file.addItem(withTitle: L("Klasöre Çıkart"), action: #selector(ArchiveWindowController.extractToFolder(_:)), keyEquivalent: "e")
         ef.keyEquivalentModifierMask = [.command, .option]
-        let et = file.addItem(withTitle: L("Şuraya Çıkart…"), action: #selector(ArchiveWindowController.extractTo(_:)), keyEquivalent: "e")
+        let et = file.addItem(withTitle: P("Tüm arşivi çıkart…", "Extract entire archive…"), action: #selector(ArchiveWindowController.extractTo(_:)), keyEquivalent: "e")
         et.keyEquivalentModifierMask = [.command, .shift]
+        file.addItem(withTitle: P("Eşleşen dosyaları çıkart…", "Extract matching files…"), action: #selector(ArchiveWindowController.extractMatchingFiles(_:)), keyEquivalent: "")
         file.addItem(withTitle: L("Seçilenleri Buraya Çıkart"), action: #selector(ArchiveWindowController.extractSelectedHere(_:)), keyEquivalent: "")
         file.addItem(withTitle: L("Seçilenleri Şuraya Çıkart…"), action: #selector(ArchiveWindowController.extractSelectedTo(_:)), keyEquivalent: "")
         file.addItem(.separator())

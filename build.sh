@@ -54,11 +54,15 @@ cp "$RARDIR/rar-license.txt" "$APP/Contents/Resources/rar-license.txt" 2>/dev/nu
 cp "$SEVENZIP" "$APP/Contents/Resources/7zz"
 cp "$SEVENZIP_LICENSE" "$APP/Contents/Resources/7zip-license.txt" 2>/dev/null || true
 chmod +x "$APP/Contents/Resources/rar" "$APP/Contents/Resources/unrar" "$APP/Contents/Resources/default.sfx" "$APP/Contents/Resources/7zz"
+echo "▸ Finder menüsü derleniyor"
+./FinderExtension/build.sh "$APP"
 xattr -cr "$APP"
 
 echo "▸ İmzalanıyor (ad-hoc)"
 codesign --force --sign - "$APP/Contents/Resources/rar" "$APP/Contents/Resources/unrar" "$APP/Contents/Resources/default.sfx" "$APP/Contents/Resources/7zz" 2>/dev/null || true
-codesign --force --deep --sign - "$APP"
+codesign --force --sign - --entitlements FinderExtension/Finder.entitlements "$APP/Contents/PlugIns/MacRARFinder.appex"
+codesign --force --sign - "$APP"
+codesign --verify --deep --strict "$APP"
 echo "✔ Derlendi: $APP"
 
 if [[ "$1" == "install" ]]; then

@@ -1,14 +1,24 @@
 # MacRAR Plus
 
-**2.3.2:** [Yeni özellikler ve doğrulama notları](docs/plus/2.3.2.tr.md). macOS 14 ortamındaki eski Swift derleyicisiyle uyumluluk düzeltmesi. Daha sade ana ekran, Önizle/Sıkıştır/Çıkart işlemleri, isteğe bağlı dosya bilgileri ve kolay sıkıştırma penceresi. Arşiv haritası, gelişmiş arama, dosya listesi aktarımı ve Finder eylemleri kullanılmaya devam eder.
+**[MacRAR Plus 2.4.0](https://github.com/BerkDrmz/MacRAR-Plus/releases/tag/v2.4.0)** ile Finder’da sağ tıklayıp doğrudan ZIP veya RAR oluşturabilir ve arşivleri çıkartabilirsiniz. Uygulama içinde [yalnızca aramanızla eşleşen dosyaları çıkartabilirsiniz](docs/plus/2.4.0.tr.md). Örneğin `ext:pdf` yazıp **Eşleşenleri çıkart…** düğmesine bastığınızda PDF dosyaları klasör yapısıyla birlikte çıkartılır.
 
 MacRAR'ın arşiv motorunu koruyan, Mac için geliştirilmiş bir sürüm. Swift/AppKit dosya listesi, SwiftUI çalışma alanı ve yerel Quick Look önizlemesi kullanır. Dosyalar ağ üzerinden gönderilmez.
 
 MacRAR Plus geliştiricisi: [BerkDrmz](https://github.com/BerkDrmz).
 
-Apple Silicon/macOS 13+ için **2.3.2** sürümü: [ZIP/DMG indir](https://github.com/BerkDrmz/MacRAR-Plus/releases/tag/v2.3.2). `./package.sh` ile aynı paket biçimleri `dist/` altında hazırlanır.
+Apple Silicon ve macOS 13 veya üzeri gerekir. `./build.sh` ve ardından `./package.sh` ile yerel ZIP ve DMG paketleri `dist/` altında hazırlanır. Yayımlanan sürümlere [GitHub Releases](https://github.com/BerkDrmz/MacRAR-Plus/releases) üzerinden ulaşabilirsiniz.
 
 Özgün kaynak kodun telif bildirimleri ve MIT lisansı [LICENSE](LICENSE) dosyasında korunur.
+
+## Finder sağ tık menüsü
+
+**MacRAR Plus → Finder sağ tık menüsü…** ile genişletmenin durumunu kontrol edin. Gerekirse **Genişletmeleri Aç** ile Finder listesinde MacRAR Plus’ı etkinleştirin.
+
+- Dosyaya veya klasöre sağ tıklayıp **MacRAR Plus ile ZIP Yap**, **MacRAR Plus ile RAR Yap** veya **MacRAR Plus ile Sıkıştır…** seçeneklerinden birini seçin.
+- Bir arşivde **Buraya Çıkart**, arşivin adına göre klasöre çıkartma, **Şuraya Çıkart…** ve **Arşivi Test Et** doğrudan görünür. Birden fazla arşiv seçiliyken **Ayrı Klasörlere Çıkart** her arşiv için ayrı bir hedef kullanır.
+- **ZIP Dosyaları İçin Varsayılan Yap** diğer biçimlerin açılış ayarlarını korur.
+
+Genişletme menüyü seçilen dosya adlarından oluşturur. Komut seçtiğinizde işlem ve yollar, tek kullanımlık bir yerel istekle ana uygulamaya iletilir. Dosyaları MacRAR Plus işler. Hızlı Eylemler de kullanılabilir.
 
 ## Başlatma
 
@@ -23,7 +33,7 @@ Hazır ZIP/DMG paketleri `dist/` içinde bulunur. DMG içinden uygulamayı Appli
 ## Kolay kullanım
 
 1. **Aç** ile arşivi seçin. Dosya türü filtresi listenin üstündeki **Tüm dosyalar** menüsündedir.
-2. Dosya seçince alttaki **Önizle**, **Sıkıştır…** ve **Çıkart…** düğmeleri kullanılır. Seçim yoksa **Çıkart…** tüm dosyaları seçtiğiniz klasöre çıkartır. **Yeni arşiv…** bilgisayarınızdan dosya seçtirir.
+2. Seçim yaptığınızda **Çıkart…** yalnızca seçilen öğeleri çıkartır. Seçilen klasörlerin tüm içeriği dahildir. Seçim yoksa etkin filtreye uyan dosyalar, filtre de yoksa tüm arşiv çıkartılır. **Temizle** (⇧⌘F) aramayı ve tür filtresini sıfırlar. **Dosya → Tüm arşivi çıkart…** (⇧⌘E) filtre açıkken de çalışır.
 3. **Diğer** menüsünden dosya bilgileri, dosya ekleme, bütünlük testi, arşiv haritası, CSV/JSON aktarımı, toplu işlemler ve geçmiş açılır.
 
 Sıkıştırma penceresi ilk olarak konum ve biçimi gösterir. Şifre için **Şifreyle koru** seçeneğini açın. Profil, sıkıştırma seviyesi, parçalara bölme ve diğer ayrıntılar **Gelişmiş seçenekler** altında bulunur. Finder’da sağ tık → Hızlı Eylemler → **MacRAR Plus • Sıkıştır…** aynı pencereyi açar.

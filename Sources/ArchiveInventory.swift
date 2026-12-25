@@ -22,12 +22,7 @@ enum ArchiveInventory {
             if cancelled() { throw CocoaError(.userCancelled) }
             let path = entry.name.hasSuffix("/") ? String(entry.name.dropLast()) : entry.name
             if let selected {
-                var candidate = path
-                var included = selected.contains(candidate)
-                while !included, let slash = candidate.lastIndex(of: "/") {
-                    candidate = String(candidate[..<slash]); included = selected.contains(candidate)
-                }
-                if !included { continue }
+                if !ArchiveSafety.isSelected(path, in: selected) { continue }
             } else {
                 if let matchingPaths, !matchingPaths.contains(path) { continue }
                 if !category.matches(entry) { continue }

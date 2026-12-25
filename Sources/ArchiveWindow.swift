@@ -178,6 +178,8 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
         model.extractSelected = { [weak self] in self?.extractSelectedTo(nil) }
         model.compressSelected = { [weak self] in self?.compressSelected(nil) }
         model.extractAll = { [weak self] in self?.extractTo(nil) }
+        model.extractMatches = { [weak self] in self?.extractMatchingFiles(nil) }
+        model.clearFilter = { [weak self] in self?.clearSearch(nil) }
         model.openPath = { [weak self] path in AppDelegate.shared.openArchive(path, reuse: self) }
         model.dropped = { paths in AppDelegate.shared.handleOpen(paths) }
         model.filter = { [weak self] category in
@@ -188,6 +190,7 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
         func col(_ id: NSUserInterfaceItemIdentifier, _ title: String, width: CGFloat, min: CGFloat = 45, align: NSTextAlignment = .left) -> NSTableColumn {
             let c = NSTableColumn(identifier: id)
             c.title = title; c.width = width; c.minWidth = min; c.headerCell.alignment = align
+            c.resizingMask = id == Self.nameCol ? [.autoresizingMask, .userResizingMask] : .userResizingMask
             if id != Self.lockCol { c.sortDescriptorPrototype = NSSortDescriptor(key: id.rawValue, ascending: true) }
             return c
         }
@@ -208,7 +211,7 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
         outline.usesAlternatingRowBackgroundColors = false
         outline.rowHeight = 34
         outline.intercellSpacing = NSSize(width: 8, height: 2)
-        outline.autoresizesOutlineColumn = true
+        outline.autoresizesOutlineColumn = false
         outline.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         outline.target = self; outline.doubleAction = #selector(doubleClicked)
         outline.registerForDraggedTypes([.fileURL])
@@ -367,11 +370,17 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
                 if parts.count == 2 { self.window?.setContentSize(NSSize(width: parts[0], height: parts[1])) }
             }
             if let filter = ProcessInfo.processInfo.environment["MACRAR_DEBUG_FILTER"] {
-                self.filterText = filter; self.applyFilter()
+                self.useQuery(filter)
             }
             if ProcessInfo.processInfo.environment["MACRAR_DEBUG_SELECT"] != nil { self.outline.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false) }
             self.updateStatus(); self.updateInspector()
             self.window?.makeFirstResponder(self.outline)
+            // AppKit can retain the initial column widths from before the
+            // optional columns were hidden when restoring a narrow window.
+            self.window?.contentView?.layoutSubtreeIfNeeded()
+            if self.outline.bounds.width > self.scroll.contentSize.width {
+                self.outline.sizeToFit()
+            }
             NSDocumentController.shared.noteNewRecentDocumentURL(URL(fileURLWithPath: path))
             ArchiveLibrary.shared.opened(path)
             if let dest = ProcessInfo.processInfo.environment["MACRAR_DEBUG_DRAG"] { self.simulateDrag(to: dest) }
@@ -399,6 +408,9 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
     }
 
     private func applyFilter() {
+        searchWork?.cancel(); searchWork = nil
+        // A selected row number can refer to a different file after filtering.
+        outline.deselectAll(nil)
         previewCandidates = nil
         if filterText.isEmpty && model.category == .all { filtered = nil; sortNodes() }
         else {
@@ -414,7 +426,8 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
             }
         }
         outline.reloadData()
-        model.hasMatches = filtered?.isEmpty != true
+        model.matches = filtered.map(MatchingFiles.init)
+        model.searchPending = false
         updateStatus(); updateInspector()
     }
 
@@ -469,7 +482,18 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
         if model.loading { statusLabel.stringValue = P("Arşiv okunuyor…", "Reading archive…"); return }
         guard info != nil else { statusLabel.stringValue = ""; return }
         if let filtered {
-            statusLabel.stringValue = filtered.isEmpty ? P("Eşleşme yok. Aramayı veya dosya filtresini değiştir.", "No matches. Change the search or file filter.") : LF("%d eşleşme", filtered.count)
+            if filtered.isEmpty {
+                statusLabel.stringValue = P("Eşleşme yok. Aramayı veya dosya filtresini değiştir.", "No matches. Change the search or file filter.")
+            } else if !outline.selectedRowIndexes.isEmpty {
+                let hasFolder = outline.selectedRowIndexes.contains { filtered.indices.contains($0) && filtered[$0].isDir }
+                statusLabel.stringValue = hasFolder
+                    ? P("Seçilen klasörlerin tüm içeriği çıkartılır.", "Selected folders include all their contents.")
+                    : P("Yalnızca seçtiğin dosyalar çıkartılır.", "Only the selected files will be extracted.")
+            } else if model.matches?.paths.isEmpty == true {
+                statusLabel.stringValue = P("Yalnızca klasörler eşleşti. İçeriğini çıkartmak için bir klasör seç.", "Only folders matched. Select a folder to extract its contents.")
+            } else {
+                statusLabel.stringValue = P("Klasör yapısı korunur. Tüm arşivi çıkartmak için ⇧⌘E.", "Folder structure is preserved. Press ⇧⌘E to extract the entire archive.")
+            }
         } else {
             statusLabel.stringValue = P("Çift tıklayarak aç · Boşluk ile önizle", "Double-click to open · Space to preview")
         }
@@ -536,6 +560,18 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
         guard let dest = Dialogs.chooseFolder(title: L("Nereye çıkartılsın?"), prompt: L("Çıkart"),
                                               initial: (info.path as NSString).deletingLastPathComponent) else { return }
         doExtract(names: nil, dest: dest)
+    }
+
+    @objc func extractMatchingFiles(_ sender: Any?) {
+        guard validate(#selector(extractMatchingFiles)), let info, let matches = model.matches,
+              !matches.paths.isEmpty else { return }
+        let title = matches.countLabel + " · " + Fmt.size(matches.size) + "\n" +
+            P("Dosyalar klasör yapısı korunarak çıkartılacak.", "Files will be extracted with their folder structure.")
+        let revision = generation
+        guard let dest = Dialogs.chooseFolder(title: title, prompt: L("Çıkart"),
+                                              initial: (info.path as NSString).deletingLastPathComponent),
+              generation == revision else { return }
+        doExtract(names: matches.paths, dest: dest)
     }
 
     @objc func extractSelectedHere(_ sender: Any?) {
@@ -844,6 +880,7 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     @objc func searchChanged(_ sender: NSSearchField) {
         filterText = sender.stringValue.trimmingCharacters(in: .whitespaces)
+        model.searchPending = true
         searchWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             self?.searchWork = nil
@@ -867,6 +904,8 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
         if model.loading { return action == #selector(openArchive) || action == #selector(newArchive) || action == #selector(cancelLoading) || action == #selector(focusSearch) }
         if window?.attachedSheet != nil { return false }
         switch action {
+        case #selector(extractMatchingFiles):
+            return info != nil && !model.searchPending && model.matches?.paths.isEmpty == false
         case #selector(compressSelected):
             return info != nil && !outline.selectedRowIndexes.isEmpty && !model.compressingSelection
         case #selector(openArchive), #selector(newArchive):
@@ -1031,6 +1070,7 @@ extension ArchiveWindowController: NSOutlineViewDataSource, NSOutlineViewDelegat
         switch id {
         case Self.nameCol:
             cell?.textField?.stringValue = filtered != nil ? node.path : node.name
+            cell?.toolTip = node.path
             cell?.imageView?.image = icon(for: node)
         case Self.sizeCol:
             cell?.textField?.stringValue = Fmt.size(node.totalSize)
