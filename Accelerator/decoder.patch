@@ -1,0 +1,88 @@
+--- a/unpack50mt.cpp
++++ b/unpack50mt.cpp
+@@ -1 +1,12 @@
++/* UnRAR (c) Alexander Roshal. MacRAR Plus extraction changes.
++UnRAR source code may be used in any software to handle
++RAR archives without limitations free of charge, but cannot be
++used to develop RAR (WinRAR) compatible archiver and to
++re-create RAR compression algorithm, which is proprietary.
++Distribution of modified UnRAR source code in separate form
++or as a part of other software is permitted, provided that
++full text of this paragraph, starting from "UnRAR source code"
++words, is included in license, or in documentation if license
++is not available, and in source code comments of resulting package.
++*/
+ // 2023.09.09: 0x400000 and 2 are optimal for i9-12900K.
+@@ -345,2 +356,19 @@
+
++  // A byte can stand for a literal only if BOTH nine-bit lookups
++  // consume exactly eight bits and agree. Keep 256 as a miss marker.
++  ushort direct[256];
++  const DecodeTable &ld = D.BlockTables.LD;
++  uint valid = 0;
++  if (ld.QuickBits == 9 && ld.DecodeLen[8] > ld.DecodeLen[7] + 49152 &&
++      D.BlockHeader.BlockSize > 1024) {
++    for (uint i=0; i<256; ++i) {
++      const uint j=2*i;
++      bool literal = ((i<<8) | 254) < ld.DecodeLen[9] &&
++        ld.QuickLen[j]==8 && ld.QuickLen[j+1]==8 &&
++        ld.QuickNum[j]==ld.QuickNum[j+1] && ld.QuickNum[j]<256;
++      direct[i] = literal ? ld.QuickNum[j] : 256;
++      valid += literal;
++    }
++  }
++
+   int BlockBorder=D.BlockHeader.BlockStart+D.BlockHeader.BlockSize-1;
+@@ -379,2 +407,20 @@
+
++    // Stay clear of partial data, the last byte and split boundaries.
++    // On any miss leave the bit cursor untouched for DecodeNumber.
++    if (valid>=216 && D.Inp.InAddr<=ReadBorder-8) {
++      const uint64 bits = D.Inp.getbits64();
++      uint mask = 0;
++      #pragma clang loop unroll(full)
++      for (int i=0; i<8; ++i) {
++        const ushort n = direct[byte(bits >> (56-8*i))];
++        CurItem->Literal[i] = byte(n);
++        mask |= n;
++      }
++      if (mask < 256) {
++        D.Inp.InAddr += 8;
++        CurItem->Type = UNPDT_LITERAL;
++        CurItem->Length = 7;
++        continue;
++      }
++    }
+     uint MainSlot=DecodeNumber(D.Inp,&D.BlockTables.LD);
+@@ -520,4 +566,14 @@
+       {
+-        *(uint64 *)(Window+UnpPtr)=*(uint64 *)(Item->Literal);
+-         UnpPtr+=8;
++        // Retain the normal write and wrap checks near either boundary.
++        size_t available = Min(MaxWinSize-UnpPtr, WrapDown(WriteBorder-UnpPtr));
++        while (available > MAX_INC_LZ_MATCH+8 && Item+1 < Border &&
++               Item[1].Type==UNPDT_LITERAL && Item[1].Length==7) {
++          memcpy(Window+UnpPtr, Item->Literal, 8);
++          UnpPtr+=8;
++          available-=8;
++          ++Item;
++        }
++        PrevPtr=UnpPtr;
++        memcpy(Window+UnpPtr, Item->Literal, 8);
++        UnpPtr+=8;
+       }
+--- a/unpackinline.cpp
++++ b/unpackinline.cpp
+@@ -57,4 +57,12 @@
+     byte *Dest=Window+UnpPtr;
++    // Only bulk-copy physically disjoint, contiguous dictionary ranges.
++    // Circular distances can turn into overlapping physical ranges.
++    const size_t gap=SrcPtr<UnpPtr ? UnpPtr-SrcPtr : SrcPtr-UnpPtr;
+     UnpPtr+=Length;
++    if (Length>=64 && gap>=Length)
++    {
++      memcpy(Dest,Src,Length);
++      return;
++    }
+
+ #ifdef UNPACK_COPY8

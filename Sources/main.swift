@@ -1,9 +1,11 @@
 import AppKit
 
-let app = NSApplication.shared
+if CommandLine.arguments.dropFirst().first == "--extract-stored" {
+    exit(StoredRARCommand.run(Array(CommandLine.arguments.dropFirst(2))))
+}
+
 let delegate = AppDelegate()
 AppDelegate.shared = delegate
-app.delegate = delegate
 
 // Komut satırı argümanları (Finder hızlı eylemleri "open -n -a MacRAR --args --komut dosya..." ile çağırır)
 var args = Array(CommandLine.arguments.dropFirst())
@@ -30,4 +32,8 @@ if let flagIndex = args.firstIndex(where: { $0.hasPrefix("--") }) {
     delegate.pendingFiles = args.filter { !$0.hasPrefix("-") }.map { ($0 as NSString).standardizingPath }
 }
 
+// Snapshot the command before Launch Services can deliver a Finder request.
+delegate.launchedFromCLI = delegate.pendingCommand != nil
+let app = NSApplication.shared
+app.delegate = delegate
 app.run()

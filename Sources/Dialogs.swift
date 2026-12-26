@@ -9,6 +9,7 @@ enum Dialogs {
 
     static func askPassword(archiveName: String, wrong: Bool = false) -> String? {
         if let dbg = ProcessInfo.processInfo.environment["MACRAR_DEBUG_PASSWORD"], !wrong { return dbg == "__cancel__" ? nil : dbg }
+        if ProcessInfo.processInfo.environment["MACRAR_DEBUG_NONINTERACTIVE"] != nil { return nil }
         activate()
         let alert = NSAlert()
         alert.messageText = wrong ? L("Şifre hatalı") : L("Şifre gerekli")
@@ -58,6 +59,7 @@ enum Dialogs {
     }
 
     static func info(_ title: String, _ detail: String) {
+        if ProcessInfo.processInfo.environment["MACRAR_DEBUG_NONINTERACTIVE"] != nil { print("\(title): \(detail)"); return }
         activate()
         let alert = NSAlert()
         alert.messageText = title

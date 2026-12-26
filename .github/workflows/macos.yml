@@ -28,5 +28,7 @@ jobs:
         run: ./build.sh
       - name: Verify package signature
         run: codesign --verify --deep --strict --verbose=2 "build/MacRAR Plus.app"
+      - name: Check application command exit codes
+        run: python3 Tests/command-exit.py "build/MacRAR Plus.app"
       - name: Measure archive preflight and tree construction
         run: ./benchmark.sh

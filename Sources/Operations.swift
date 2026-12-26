@@ -58,10 +58,11 @@ enum Ops {
 
     static func runJob(title: String, stages: [Stage], cwd: String? = nil,
                        host: NSWindow?, totalFiles: Int?, stripPrefix: String? = nil,
+                       sparseProbe: SparseRAR.Probe? = nil,
                        completion: @escaping (RarResult) -> Void) {
-        let panel = ProgressPanel(title: title)
-        panel.stripPrefix = stripPrefix
         let job = RarJob()
+        job.sparseProbe = sparseProbe
+        var panel: ProgressPanel?
         let taskID = TaskCenter.shared.begin { job.cancel() }
         var sawPercent = false
         var fileIndex = 0
@@ -69,30 +70,38 @@ enum Ops {
         job.onEvent = { ev in
             switch ev {
             case .file(let name):
-                panel.setFile(name)
+                panel?.setFile(name)
                 if name != lastName {
                     lastName = name
                     fileIndex += 1
                     // Yüzde bilgisi gelmeyen boru hattı işlemlerinde dosya sayısına göre ilerle
                     if !sawPercent, let total = totalFiles, total > 0 {
-                        panel.setFraction(Double(min(fileIndex, total)) / Double(total))
+                        panel?.setFraction(Double(min(fileIndex, total)) / Double(total))
                     }
                 }
             case .progress(let pct):
                 // rar/unrar/7zz yüzdesi arşivin toplam ilerlemesidir
                 sawPercent = true
-                panel.setFraction(Double(pct) / 100.0)
+                panel?.setFraction(Double(pct) / 100.0)
             }
         }
-        panel.onCancel = { job.cancel() }
-        panel.show(on: host)
+        var finished = false
         job.start(stages: stages, cwd: cwd) { result in
-            panel.onCancel = nil
+            finished = true
+            panel?.onCancel = nil
             job.onEvent = nil
-            panel.dismiss()
+            panel?.dismiss()
+            panel = nil
             TaskCenter.shared.finish(taskID)
             completion(result)
         }
+        // The engine can work while AppKit lays out the progress window.
+        guard !finished else { return }
+        let progress = ProgressPanel(title: title)
+        panel = progress
+        progress.stripPrefix = stripPrefix
+        progress.onCancel = { job.cancel() }
+        progress.show(on: host)
     }
 
     static func runJob(title: String, tool: RarTool, args: [String], cwd: String? = nil,
@@ -106,34 +115,114 @@ enum Ops {
     // MARK: Listeleme (şifre döngüsüyle)
 
     private enum ListingVerification { case afterParsing, atExtractionPreflight }
+    private enum ListingSource {
+        case verified(ArchiveRevision)
+        case watching(VolumeWatch)
+        var count: Int {
+            switch self {
+            case .verified(let revision): return revision.parts.count
+            case .watching(let watch): return watch.files.count
+            }
+        }
+    }
 
     static func listForCommand(_ archive: String, completion: @escaping (ArchiveInfo?, String?) -> Void) {
         listForCommand(archive, verification: .afterParsing, completion: completion)
     }
 
-    /// Keep the listing private until extract's first step checks the full opening
-    /// revision. This one scan covers both listing and extraction preflight.
-    static func extractForCommand(_ archive: String, dest: String, completion: @escaping (Bool) -> Void) {
-        listForCommand(archive, verification: .atExtractionPreflight) { info, password in
-            guard let info, info.revision != nil else { completion(false); return }
+    /// A single launch request can begin its read-only work while AppKit
+    /// starts. No destination, password prompt or UI is touched on this queue.
+    final class FinderRead {
+        let path: String
+        let token = TaskCancellation()
+        let ready = DispatchGroup()
+        enum Preparation {
+            case password
+            case listed(RarResult)
+        }
+        private(set) var listing: (VolumeWatch, Preparation)?
+
+        init?(_ command: Command?) {
+            let files: [String]
+            switch command {
+            case .extractHere(let paths), .extractFolder(let paths): files = paths
+            default: return nil
+            }
+            guard files.count == 1,
+                  files[0].range(of: #"\.part0*1\.rar$"#, options: [.regularExpression, .caseInsensitive]) != nil else { return nil }
+            path = files[0]
+            DispatchQueue.global(qos: .userInitiated).async(group: ready) { [self] in
+                let url = URL(fileURLWithPath: path)
+                guard let first = try? fileStatusWithoutFollowingLinks(url),
+                      first.st_mode & S_IFMT == S_IFREG, first.st_size >= 64 << 20,
+                      let local = try? fileStatusWithoutFollowingLinks(URL(fileURLWithPath: "/private/var")),
+                      first.st_dev == local.st_dev, (try? ArchiveSafety.rejectLinks(in: url)) != nil,
+                      let handle = try? FileHandle(forReadingFrom: url) else { return }
+                defer { try? handle.close() }
+                guard let prefix = try? handle.read(upToCount: 46),
+                      let watch = VolumeWatch.start(url, cancellation: token) else { return }
+                if StoredRAR.needsHeaderPassword(prefix) {
+                    listing = (watch, .password)
+                    return
+                }
+                let stages = RarRunner.listStages(path, password: nil, volumeCount: watch.files.count)
+                listing = (watch, .listed(RarRunner.runStages(stages, cancellation: token)))
+            }
+        }
+    }
+
+    /// Only command extraction can use a transient watch. Never return an
+    /// unverified listing to a document window or an archive mutation.
+    static func extractForCommand(_ archive: String, dest: String, opening: FinderRead? = nil, completion: @escaping (Bool) -> Void) {
+        listForCommand(archive, verification: .atExtractionPreflight, opening: opening) { info, password in
+            guard let info, info.revision != nil || info.volumeWatch != nil else { completion(false); return }
             extract(info: info, names: nil, dest: dest, password: password, host: nil) { ok, _ in completion(ok) }
         }
     }
 
     /// Finder commands have no document window to display loading or cancellation.
     private static func listForCommand(_ archive: String, verification: ListingVerification,
+                                       opening: FinderRead? = nil,
                                        completion: @escaping (ArchiveInfo?, String?) -> Void) {
-        let token = TaskCancellation()
-        let panel = ProgressPanel(title: P("Arşiv okunuyor", "Reading archive"))
-        panel.setFile(name(archive))
-        panel.onCancel = { token.cancel() }
-        let show = DispatchWorkItem { panel.show(on: nil) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: show)
-        startListing(archive: archive, password: nil, triedPassword: false, cancellation: token, verification: verification) { info, password in
-            show.cancel()
-            panel.onCancel = nil
+        let prepared = opening?.path.utf8.elementsEqual(archive.utf8) == true ? opening : nil
+        let token = prepared?.token ?? TaskCancellation()
+        let panel = TaskProgress(title: P("Arşiv okunuyor", "Reading archive"), host: nil,
+                                 token: token, file: name(archive), delay: 0.35)
+        let finish: (ArchiveInfo?, String?) -> Void = { info, password in
             panel.dismiss()
             completion(info, password)
+        }
+        guard let prepared else {
+            startListing(archive: archive, password: nil, triedPassword: false, cancellation: token, verification: verification, completion: finish)
+            return
+        }
+        let id = TaskCenter.shared.begin { token.cancel() }
+        let receivePrepared = {
+            TaskCenter.shared.finish(id)
+            if let (watch, preparation) = prepared.listing {
+                switch preparation {
+                case .password:
+                    guard !token.cancelled, let password = Dialogs.askPassword(archiveName: name(archive)) else {
+                        token.cancel()
+                        ArchiveLibrary.shared.record(P("Arşiv okuma", "Archive listing"), archive: archive, success: false,
+                                                     detail: P("Şifre girişi iptal edildi.", "Password entry cancelled."), cancelled: true)
+                        finish(nil, nil)
+                        return
+                    }
+                    listAccessibleAsync(archive: archive, password: password, triedPassword: true, revision: .watching(watch),
+                                        verification: verification, cancellation: token, completion: finish)
+                case .listed(let result):
+                    listAccessibleAsync(archive: archive, password: nil, triedPassword: false, revision: .watching(watch),
+                                        verification: verification, cancellation: token, initial: result, completion: finish)
+                }
+            } else {
+                startListing(archive: archive, password: nil, triedPassword: false, cancellation: token, verification: verification, completion: finish)
+            }
+        }
+        if prepared.ready.wait(timeout: .now()) == .success {
+            receivePrepared()
+        } else {
+            prepared.ready.notify(queue: .main, execute: receivePrepared)
         }
     }
 
@@ -154,13 +243,17 @@ enum Ops {
         // attributed to the app, before its bundled engine touches the archive.
         let accessID = TaskCenter.shared.begin { cancellation.cancel() }
         DispatchQueue.global(qos: .userInitiated).async {
-            let access = Result { () throws -> ArchiveRevision in
+            let access = Result { () throws -> ListingSource in
                 try cancellation.check()
                 let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: archive))
                 defer { try? handle.close() }
                 _ = try handle.read(upToCount: 1)
                 try cancellation.check()
-                return try ArchiveRevision.read(URL(fileURLWithPath: archive), cancelled: { cancellation.cancelled })
+                let url = URL(fileURLWithPath: archive)
+                if verification == .atExtractionPreflight, let watch = VolumeWatch.start(url, cancellation: cancellation) {
+                    return .watching(watch)
+                }
+                return .verified(try ArchiveRevision.read(url, cancelled: { cancellation.cancelled }))
             }
             DispatchQueue.main.async {
                 TaskCenter.shared.finish(accessID)
@@ -179,14 +272,12 @@ enum Ops {
 
     @discardableResult
     private static func listAccessibleAsync(archive: String, password: String?, triedPassword: Bool,
-                                           revision: ArchiveRevision, verification: ListingVerification,
-                                           cancellation: TaskCancellation,
+                                           revision: ListingSource, verification: ListingVerification,
+                                           cancellation: TaskCancellation, initial: RarResult? = nil,
                                            completion: @escaping (ArchiveInfo?, String?) -> Void) -> TaskCancellation {
-        let job = RarJob(); job.capturesListing = true
-        cancellation.onCancel { job.cancel() }
         let taskID = TaskCenter.shared.begin { cancellation.cancel() }
         let probe = !triedPassword && Formats.probeSevenZipHeaders(archive, password: password)
-        job.start(stages: RarRunner.listStages(archive, password: probe ? nil : password, volumeCount: revision.parts.count)) { result in
+        let receive: (RarResult) -> Void = { result in
             cancellation.clearHandler()
             guard !cancellation.cancelled, !result.cancelled else {
                 TaskCenter.shared.finish(taskID)
@@ -220,13 +311,19 @@ enum Ops {
                     } else {
                         info = RarRunner.parse7zListing(result.output, path: archive)
                     }
-                    if verification == .afterParsing {
-                        guard try ArchiveRevision.read(URL(fileURLWithPath: archive), cancelled: { cancellation.cancelled }) == revision else {
-                            throw ArchiveSafetyError(message: P("Arşiv okuma sırasında değişti; listeyi yeniden yükleyin.", "Archive changed while listing; reload it."))
+                    switch revision {
+                    case .verified(let opening):
+                        if verification == .afterParsing {
+                            guard try ArchiveRevision.read(URL(fileURLWithPath: archive), cancelled: { cancellation.cancelled }) == opening else {
+                                throw ArchiveSafetyError(message: P("Arşiv okuma sırasında değişti; listeyi yeniden yükleyin.", "Archive changed while listing; reload it."))
+                            }
+                            try ArchiveSafety.validateEntries(info.entries)
                         }
-                        try ArchiveSafety.validateEntries(info.entries)
+                        info.revision = opening
+                    case .watching(let watch):
+                        try watch.check()
+                        info.volumeWatch = watch
                     }
-                    info.revision = revision
                     try cancellation.check()
                     if triedPassword { info.headersEncrypted = true }
                     return info
@@ -240,6 +337,13 @@ enum Ops {
                     }
                 }
             }
+        }
+        if let initial {
+            receive(initial)
+        } else {
+            let job = RarJob(); job.capturesListing = true
+            cancellation.onCancel { job.cancel() }
+            job.start(stages: RarRunner.listStages(archive, password: probe ? nil : password, volumeCount: revision.count), completion: receive)
         }
         return cancellation
     }
@@ -256,6 +360,11 @@ enum Ops {
 
     enum OverwriteArg { case overwrite, rename, skip }
 
+    private static func storedCandidate(_ info: ArchiveInfo) -> Bool {
+        !info.isSolid && info.entries.contains(where: { $0.size >= 128 << 20 }) &&
+            info.entries.allSatisfy { $0.isDirectory || $0.compression.contains(" -m0 ") }
+    }
+
     static func extractStages(info: ArchiveInfo, names: [String]?, dest: String, password: String?, mode: OverwriteArg) -> [Stage] {
         let destSlash = dest.hasSuffix("/") ? dest : dest + "/"
         switch info.kind {
@@ -264,9 +373,22 @@ enum Ops {
                 return [(.sevenZip, ["x", "-spd", "-y", "-o" + dest] + RarRunner.passwordArgs7z(password) + ["--", info.path])]
             }
             var args = ["x", "-y", mode == .overwrite ? "-o+" : "-or"] + RarRunner.passwordArgs(password) + ["--", info.path]
+            var tool: RarTool = .unrar
+            if info.volumeWatch != nil {
+                let workers = EnergyPolicy.decodeWorkers
+                if names == nil, workers > 1, info.details.hasPrefix("RAR 5,"),
+                   info.entries.contains(where: { entry in
+                       !entry.isDirectory && entry.compression.split(separator: " ").contains {
+                           ["-m1", "-m2", "-m3", "-m4", "-m5"].contains($0)
+                       }
+                   }), FileManager.default.isExecutableFile(atPath: RarRunner.url(.acceleratedUnrar).path) {
+                    tool = .acceleratedUnrar
+                }
+                args.insert("-mt\(tool == .acceleratedUnrar ? workers : EnergyPolicy.verificationWorkers)", at: 1)
+            }
             if let names { args += names }
             args.append(destSlash)
-            return [(.unrar, args)]
+            return [(tool, args)]
         case .other:
             let ow = mode == .overwrite ? "-aoa" : "-aou"
             if info.tarCompressed {
@@ -291,7 +413,51 @@ enum Ops {
         extractionLocks.insert(lockKey)
         let finished = completion
         let completion: (Bool, String?) -> Void = { ok, pw in extractionLocks.remove(lockKey); finished(ok, pw) }
-        TaskCenter.shared.work(title: P("Hedef kontrol ediliyor", "Checking destination"), host: host, body: { token in
+        if let watch = info.volumeWatch, names == nil, host == nil,
+           dest == folderNamedAfterArchive(info.path), storedCandidate(info),
+           password != nil || !info.hasEncryptedFiles {
+            let destination = URL(fileURLWithPath: dest).standardizedFileURL
+            let token = TaskCancellation()
+            let id = TaskCenter.shared.begin { token.cancel() }
+            let panel = TaskProgress(title: LF("Çıkartılıyor: %@", name(info.path)), host: nil, token: token, delay: 0.65)
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = Result { () throws -> URL in
+                    let workers = EnergyPolicy.verificationWorkers
+                    let parent = URL(fileURLWithPath: info.path).standardizedFileURL.deletingLastPathComponent()
+                    guard workers > 1, destination.deletingLastPathComponent().path == parent.path,
+                          !FileManager.default.fileExists(atPath: destination.path) else { throw StoredRAR.Failure.unsupported }
+                    return try StoredRARCommand.publish(info, destination: destination, watch: watch, password: password,
+                                                        workers: workers, token: token) { file, fraction in
+                        DispatchQueue.main.async { panel.update(file: file, fraction: fraction) }
+                    }
+                }
+                DispatchQueue.main.async {
+                    panel.dismiss()
+                    TaskCenter.shared.finish(id)
+                    switch result {
+                    case .success:
+                        ArchiveLibrary.shared.record(P("Dosyalar çıkarıldı", "Files extracted"), archive: info.path, destination: dest, success: true)
+                        completion(true, password)
+                    case .failure(StoredRAR.Failure.unsupported) where !token.cancelled:
+                        preflight(info: info, names: nil, dest: dest, password: password, host: nil, quiet: quiet, completion: completion)
+                    case .failure(let error):
+                        ArchiveLibrary.shared.record(P("Çıkarma", "Extraction"), archive: info.path, success: false,
+                                                     detail: error.localizedDescription, cancelled: token.cancelled)
+                        if !token.cancelled { Dialogs.error(L("Çıkartma başarısız"), error.localizedDescription) }
+                        completion(false, password)
+                    }
+                }
+            }
+            return
+        }
+        preflight(info: info, names: names, dest: dest, password: password, host: host, quiet: quiet, completion: completion)
+    }
+
+    private static func preflight(info: ArchiveInfo, names: [String]?, dest: String, password: String?, host: NSWindow?,
+                                  quiet: Bool, completion: @escaping (Bool, String?) -> Void) {
+        TaskCenter.shared.work(title: P("Hedef kontrol ediliyor", "Checking destination"), host: host,
+                               progressDelay: info.volumeWatch == nil ? 0 : 0.2, body: { token in
+            try info.volumeWatch?.check()
             if let revision = info.revision {
                 guard try ArchiveRevision.read(URL(fileURLWithPath: info.path), cancelled: { token.cancelled }) == revision else { throw ArchiveSafetyError(message: P("Arşiv değişti. Listeyi yeniden yükleyin.", "Archive changed. Reload the listing.")) }
             }
@@ -331,13 +497,24 @@ enum Ops {
                                    host: NSWindow?, count: Int?, quiet: Bool, policies: [String: ArchiveSafety.Collision] = [:], completion: @escaping (Bool, String?) -> Void) {
         let fm = FileManager.default
         let destination = URL(fileURLWithPath: dest)
-        let staging = destination.appendingPathComponent(".macrarplus-stage-\(UUID().uuidString)")
+        // Only publish a complete new sibling. Existing folders still pass
+        // through the collision policy and per-entry commit.
+        let publishFolder = info.volumeWatch != nil && names == nil && host == nil &&
+            dest == folderNamedAfterArchive(info.path) && policies.isEmpty &&
+            destination.deletingLastPathComponent().standardizedFileURL.path ==
+                URL(fileURLWithPath: info.path).deletingLastPathComponent().standardizedFileURL.path &&
+            !fm.fileExists(atPath: dest)
+        let parent = publishFolder ? destination.deletingLastPathComponent() : destination
+        let staging = parent.appendingPathComponent(".macrarplus-stage-\(UUID().uuidString)")
         do {
-            try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+            if publishFolder { try ArchiveSafety.rejectLinks(in: parent) }
+            else { try fm.createDirectory(at: destination, withIntermediateDirectories: true) }
             try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         } catch { Dialogs.error(L("Çıkartma başarısız"), error.localizedDescription); completion(false, password); return }
         let stages = extractStages(info: info, names: names, dest: staging.path, password: password, mode: .overwrite)
-        runJob(title: LF("Çıkartılıyor: %@", name(info.path)), stages: stages, host: host, totalFiles: count, stripPrefix: staging.path) { r in
+        info.volumeWatch?.compareDuringExtraction()
+        let title = LF("Çıkartılıyor: %@", name(info.path))
+        let done: (RarResult) -> Void = { r in
             if r.cancelled {
                 try? fm.removeItem(at: staging)
                 ArchiveLibrary.shared.record(P("Çıkarma", "Extraction"), archive: info.path, success: false, detail: P("İşlem iptal edildi.", "Operation cancelled."), cancelled: true)
@@ -355,12 +532,21 @@ enum Ops {
                 Dialogs.error(L("Çıkartma başarısız"), r.errorSummary); completion(false, password); return
             }
             // File validation and moving may be expensive; keep it away from the UI thread.
-            TaskCenter.shared.work(title: P("Dosyalar hedefe aktarılıyor", "Transferring files"), host: host, commitsChanges: true, body: { token in
-                defer { try? fm.removeItem(at: staging) }
+            TaskCenter.shared.work(title: P("Dosyalar hedefe aktarılıyor", "Transferring files"), host: host, commitsChanges: true,
+                                   progressDelay: info.volumeWatch == nil ? 0 : 0.2, body: { token in
+                var published = false
+                defer { if !published { try? fm.removeItem(at: staging) } }
+                try info.volumeWatch?.verify(token)
                 if let revision = info.revision {
                     guard try ArchiveRevision.read(URL(fileURLWithPath: info.path), cancelled: { token.cancelled }) == revision else { throw ArchiveSafetyError(message: P("Arşiv çıkarma sırasında değişti; hedef korundu.", "Archive changed during extraction; destination preserved.")) }
                 }
                 try ArchiveSafety.validateExtracted(staging, entries: ArchiveSafety.selectedEntries(info, names: names))
+                try info.volumeWatch?.check()
+                if publishFolder {
+                    try ArchiveSafety.publishNewFolder(staging, to: destination, token: token)
+                    published = true
+                    return
+                }
                 let canonicalPolicies = Dictionary(policies.map { (ArchiveSafety.relativePath($0.key), $0.value) }, uniquingKeysWith: { _, last in last })
                 try ArchiveSafety.commit(staging: staging, destination: destination, rename: mode == .rename, skip: mode == .skip, policies: canonicalPolicies, requireCollisionDecision: true, protecting: info, cancelled: { token.cancelled })
             }) { result in
@@ -374,6 +560,92 @@ enum Ops {
                     if (error as? CocoaError)?.code != .userCancelled { Dialogs.error(L("Çıkartma başarısız"), error.localizedDescription) }
                     completion(false, password)
                 }
+            }
+        }
+        let standard = {
+            runStandardExtraction(info: info, names: names, staging: staging, password: password, stages: stages,
+                                  title: title, host: host, count: count, done: done)
+        }
+        guard names == nil, let watch = info.volumeWatch, storedCandidate(info) else { standard(); return }
+        let token = TaskCancellation()
+        let id = TaskCenter.shared.begin { token.cancel() }
+        // Building a panel just before commit can cost more than the remaining I/O.
+        let panel = TaskProgress(title: title, host: host, token: token, delay: 0.65)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { () throws -> Bool in
+                try token.check()
+                let workers = EnergyPolicy.verificationWorkers
+                guard workers > 1, try fileStatusWithoutFollowingLinks(staging).st_dev ==
+                        fileStatusWithoutFollowingLinks(URL(fileURLWithPath: "/private/var")).st_dev else { return false }
+                try watch.check()
+                let reader: StoredRAR
+                do { reader = try StoredRAR(info: info, files: watch.files, password: password, token: token) }
+                catch StoredRAR.Failure.unsupported { return false }
+                try reader.extract(to: staging, workers: workers, token: token) { file, fraction in
+                    DispatchQueue.main.async { panel.update(file: file, fraction: fraction) }
+                }
+                return true
+            }
+            DispatchQueue.main.async {
+                panel.dismiss()
+                TaskCenter.shared.finish(id)
+                if token.cancelled { done(RarResult(code: 2, output: "", cancelled: true)); return }
+                switch result {
+                case .success(false): standard()
+                case .success(true): done(RarResult(code: 0, output: ""))
+                case .failure(let error):
+                    done(RarResult(code: 2, output: error.localizedDescription))
+                }
+            }
+        }
+    }
+
+    private static func runStandardExtraction(info: ArchiveInfo, names: [String]?, staging: URL, password: String?,
+                                              stages: [Stage], title: String, host: NSWindow?, count: Int?,
+                                              done: @escaping (RarResult) -> Void) {
+        let fm = FileManager.default
+        guard names == nil, info.volumeWatch != nil, let sparse = SparseRAR(info) else {
+            runJob(title: title, stages: stages, host: host, totalFiles: count, stripPrefix: staging.path, completion: done)
+            return
+        }
+        let probe = SparseRAR.Probe(sparse, staging: staging)
+        runJob(title: title, stages: stages, host: host, totalFiles: count, stripPrefix: staging.path, sparseProbe: probe) { result in
+            guard probe.triggered, !result.cancelled, !result.ok, !result.wrongPassword else { done(result); return }
+            // The first process has exited. Never mix its partial tree with
+            // streamed output or restart an operation cancelled by the user.
+            do {
+                try fm.removeItem(at: staging)
+                try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            } catch { done(RarResult(code: -1, output: error.localizedDescription)); return }
+            runSparse(sparse, info: info, staging: staging, password: password, stages: stages, title: title,
+                      host: host, count: count, done: done)
+        }
+    }
+
+    private static func runSparse(_ sparse: SparseRAR, info: ArchiveInfo, staging: URL, password: String?,
+                                  stages: [Stage], title: String, host: NSWindow?, count: Int?,
+                                  done: @escaping (RarResult) -> Void) {
+        let token = TaskCancellation()
+        let panel = ProgressPanel(title: title)
+        let id = TaskCenter.shared.begin { token.cancel() }
+        panel.setFile(sparse.entry.name)
+        panel.onCancel = { token.cancel() }
+        panel.show(on: host)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let extracted = (try? sparse.extract(info.path, into: staging, password: password, token: token) { fraction in
+                DispatchQueue.main.async { panel.setFraction(fraction) }
+            }) == true
+            DispatchQueue.main.async {
+                panel.onCancel = nil
+                panel.dismiss()
+                TaskCenter.shared.finish(id)
+                if token.cancelled { done(RarResult(code: 2, output: "", cancelled: true)); return }
+                var remaining = stages
+                if extracted {
+                    if info.entries.count == 1 { done(RarResult(code: 0, output: "")); return }
+                    remaining[0].args.insert("-x" + sparse.entry.name, at: 1)
+                }
+                runJob(title: title, stages: remaining, host: host, totalFiles: count, stripPrefix: staging.path, completion: done)
             }
         }
     }

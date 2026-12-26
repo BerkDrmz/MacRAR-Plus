@@ -49,15 +49,16 @@ struct ContentRevision: Equatable {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hash = SHA256()
+        let size = 1024 * 1024
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 64)
+        defer { buffer.deallocate() }
         while true {
             if cancelled() { throw CocoaError(.userCancelled) }
-            // FileHandle can retain autoreleased buffers until the entire operation finishes.
-            let more = try autoreleasepool { () throws -> Bool in
-                guard let chunk = try handle.read(upToCount: 1024 * 1024), !chunk.isEmpty else { return false }
-                hash.update(data: chunk)
-                return true
-            }
-            if !more { break }
+            let n = Darwin.read(handle.fileDescriptor, buffer, size)
+            if n < 0 && errno == EINTR { continue }
+            guard n >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            if n == 0 { break }
+            hash.update(bufferPointer: UnsafeRawBufferPointer(start: buffer, count: n))
         }
         return Data(hash.finalize())
     }
@@ -125,7 +126,45 @@ struct ArchiveRevision: Equatable {
     struct Part: Equatable { let name: String; let content: ContentRevision }
     let parts: [Part]
 
-    static func read(_ url: URL, cancelled: () -> Bool = { false }) throws -> ArchiveRevision {
+    // Only overlap large reads on the startup data volume. Keep network,
+    // external and small inputs on the ordinary sequential path.
+    private static func workerCount(for files: [URL]) -> Int {
+        guard files.count > 1, let first = try? fileStatusWithoutFollowingLinks(files[0]),
+              first.st_size >= 32 * 1024 * 1024,
+              let local = try? fileStatusWithoutFollowingLinks(URL(fileURLWithPath: "/private/var")),
+              first.st_dev == local.st_dev else { return 1 }
+        return min(files.count, EnergyPolicy.verificationWorkers)
+    }
+
+    static func readParts(_ files: [URL], workers: Int, cancelled: () -> Bool) throws -> [Part] {
+        guard workers > 1, files.count > 1 else {
+            return try files.map { Part(name: $0.lastPathComponent, content: try ContentRevision.read($0, cancelled: cancelled)) }
+        }
+        let lock = NSLock()
+        var results = [Part?](repeating: nil, count: files.count)
+        var failure: Error?
+        let count = min(workers, files.count)
+        DispatchQueue.concurrentPerform(iterations: count) { worker in
+            for i in stride(from: worker, to: files.count, by: count) {
+                do {
+                    let content = try ContentRevision.read(files[i]) {
+                        lock.withLock { failure != nil || cancelled() }
+                    }
+                    lock.withLock { results[i] = Part(name: files[i].lastPathComponent, content: content) }
+                } catch {
+                    lock.withLock { if failure == nil { failure = error } }
+                    return
+                }
+            }
+        }
+        if let failure { throw failure }
+        return try results.map {
+            guard let part = $0 else { throw CocoaError(.fileReadUnknown) }
+            return part
+        }
+    }
+
+    static func volumeURLs(_ url: URL) throws -> [URL]? {
         let parent = url.deletingLastPathComponent(), name = url.lastPathComponent
         var pattern: String?
         if let range = name.range(of: #"\.part\d+\.(rar|sfx)$"#, options: [.regularExpression, .caseInsensitive]) {
@@ -144,20 +183,24 @@ struct ArchiveRevision: Equatable {
                 pattern = "^" + stem + #"\.(?:rar|sfx|r\d\d)$"#
             }
         }
-        let matcher = try pattern.map { try NSRegularExpression(pattern: $0, options: .caseInsensitive) }
-        func paths() throws -> [URL] {
-            guard let matcher else { return [url] }
-            return try FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)
-                .filter {
-                    let file = $0.lastPathComponent
-                    return matcher.firstMatch(in: file, range: NSRange(file.startIndex..., in: file)) != nil
-                }
-                .sorted { $0.lastPathComponent < $1.lastPathComponent }
-        }
-        let files = try paths()
+        guard let pattern else { return nil }
+        let matcher = try NSRegularExpression(pattern: pattern, options: .caseInsensitive)
+        let files = try FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)
+            .filter {
+                let file = $0.lastPathComponent
+                return matcher.firstMatch(in: file, range: NSRange(file.startIndex..., in: file)) != nil
+            }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
         guard files.contains(where: { $0.lastPathComponent == name }) else { throw CocoaError(.fileReadNoSuchFile) }
-        let parts = try files.map { Part(name: pattern == nil ? "" : $0.lastPathComponent, content: try ContentRevision.read($0, cancelled: cancelled)) }
-        guard try paths() == files else { throw ArchiveSafetyError(message: P("Arşiv parçaları okuma sırasında değişti.", "Archive volumes changed while reading.")) }
+        return files
+    }
+
+    static func read(_ url: URL, cancelled: () -> Bool = { false }) throws -> ArchiveRevision {
+        guard let files = try volumeURLs(url) else {
+            return ArchiveRevision(parts: [Part(name: "", content: try ContentRevision.read(url, cancelled: cancelled))])
+        }
+        let parts = try readParts(files, workers: workerCount(for: files), cancelled: cancelled)
+        guard try volumeURLs(url) == files else { throw ArchiveSafetyError(message: P("Arşiv parçaları okuma sırasında değişti.", "Archive volumes changed while reading.")) }
         return ArchiveRevision(parts: parts)
     }
 }

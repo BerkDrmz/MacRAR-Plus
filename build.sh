@@ -46,6 +46,8 @@ swiftc -O -swift-version 5 \
 echo "▸ Paketleniyor"
 cp Info.plist "$APP/Contents/Info.plist"
 cp LICENSE "$APP/Contents/Resources/Source-LICENSE.txt"
+zsh Accelerator/build.sh "$APP/Contents/Resources/macrar-unpack"
+cp Accelerator/unrar-license.txt "$APP/Contents/Resources/unrar-license.txt"
 mkdir -p "$APP/Contents/Resources/en.lproj" "$APP/Contents/Resources/tr.lproj"
 cp Resources/tr.lproj/InfoPlist.strings "$APP/Contents/Resources/tr.lproj/"
 echo -n "APPL????" > "$APP/Contents/PkgInfo"

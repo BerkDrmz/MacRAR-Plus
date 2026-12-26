@@ -23,7 +23,7 @@ struct ArchiveSourceFiles {
 
     init(_ info: ArchiveInfo) {
         let source = URL(fileURLWithPath: info.path)
-        var files = [source]
+        var files = info.volumeWatch?.files ?? [source]
         for part in info.revision?.parts ?? [] where !part.name.isEmpty {
             files.append(source.deletingLastPathComponent().appendingPathComponent(part.name))
         }
@@ -261,6 +261,14 @@ enum ArchiveSafety {
         for entry in entries where !entry.isDirectory {
             let attrs = try FileManager.default.attributesOfItem(atPath: folder.appendingPathComponent(entry.name).path)
             guard (attrs[.size] as? NSNumber)?.int64Value == entry.size else { throw ArchiveSafetyError(message: P("Çıkarılan dosya boyutu eşleşmiyor: ", "Extracted file size mismatch: ") + entry.name) }
+        }
+    }
+
+    static func publishNewFolder(_ stage: URL, to destination: URL, token: TaskCancellation) throws {
+        try rejectLinks(in: destination.deletingLastPathComponent())
+        try token.check()
+        guard renamex_np(stage.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }
 

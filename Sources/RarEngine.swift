@@ -19,6 +19,7 @@ struct ArchiveEntry {
     var attributes: String = ""
     var compression: String = ""
     var linkTarget: String? = nil
+    var preciseTime: String?
 
     var displayName: String { (name as NSString).lastPathComponent }
     var parentPath: String { (name as NSString).deletingLastPathComponent }
@@ -31,6 +32,7 @@ struct ArchiveInfo {
     var entries: [ArchiveEntry]
     var headersEncrypted: Bool = false
     var revision: ArchiveRevision? = nil
+    var volumeWatch: VolumeWatch?
     /// tar.gz / tar.xz gibi: dış katman 7zz ile açılıp iç tar'a aktarılır
     var tarCompressed: Bool { Formats.isTarCompressed(path) }
 
@@ -112,7 +114,7 @@ struct RarResult {
     }
 }
 
-enum RarTool { case rar, unrar, sevenZip }
+enum RarTool { case rar, unrar, acceleratedUnrar, sevenZip }
 
 typealias Stage = (tool: RarTool, args: [String])
 
@@ -184,6 +186,7 @@ enum RarRunner {
         switch tool {
         case .rar: return resourceDir.appendingPathComponent("rar")
         case .unrar: return resourceDir.appendingPathComponent("unrar")
+        case .acceleratedUnrar: return resourceDir.appendingPathComponent("macrar-unpack")
         case .sevenZip: return resourceDir.appendingPathComponent("7zz")
         }
     }
@@ -204,6 +207,13 @@ enum RarRunner {
         p.executableURL = url(tool)
         let isHeavy = ["a", "x", "e", "t", "d", "rn"].contains(args.first ?? "")
         var budget = isHeavy ? [tool == .sevenZip ? "-mmt=\(EnergyPolicy.threads)" : "-mt\(EnergyPolicy.threads)"] : []
+        // Streaming a large stored file can overlap decoding and checksums.
+        // Use the AC-only cap, including explicit energy preferences.
+        if tool == .unrar, args.first == "p" { budget = ["-mt\(EnergyPolicy.verificationWorkers)"] }
+        if tool == .unrar || tool == .acceleratedUnrar, args.first == "x",
+           args.prefix(while: { $0 != "--" }).contains(where: { $0.hasPrefix("-mt") }) {
+            budget = []
+        }
         if args.first == "a", let dictionary = EnergyPolicy.dictionaryMiB {
             if tool == .rar { budget.append("-md\(dictionary)m") }
             else if tool == .sevenZip {
@@ -373,7 +383,7 @@ enum RarRunner {
             e.size = Int64(block["Size"] ?? "") ?? 0
             e.packedSize = Int64(block["Packed size"] ?? "") ?? 0
             e.ratio = block["Ratio"] ?? ""
-            if let m = block["mtime"] { e.mtime = String(m.prefix(19)) }
+            if let m = block["mtime"] { e.mtime = String(m.prefix(19)); e.preciseTime = m }
             e.crc = block["CRC32"] ?? block["CRC32 MAC"] ?? ""
             e.encrypted = (block["Flags"] ?? "").contains("encrypted")
             e.attributes = block["Attributes"] ?? ""
@@ -539,6 +549,7 @@ final class RarJob {
     private var buffer = Data()
     private var output = ""
     var capturesListing = false
+    var sparseProbe: SparseRAR.Probe?
     private var outputBytes = 0
     private var lastEventTime: TimeInterval = 0
     private var pendingFile: String?
@@ -578,16 +589,26 @@ final class RarJob {
         }
         let outputPipe = Pipe()
         processes.last?.standardOutput = outputPipe; processes.last?.standardError = outputPipe
+        let ended = DispatchGroup()
         var launched = [Process]()
         do {
-            for p in processes { try p.run(); launched.append(p) }
+            for p in processes {
+                ended.enter()
+                p.terminationHandler = { _ in ended.leave() }
+                do { try p.run() } catch {
+                    p.terminationHandler = nil
+                    ended.leave()
+                    throw error
+                }
+                launched.append(p)
+            }
         } catch {
             launched.filter { $0.isRunning }.forEach { $0.terminate() }
             pipes.forEach { try? $0.fileHandleForReading.close(); try? $0.fileHandleForWriting.close() }
             try? outputPipe.fileHandleForWriting.close()
             queue.async {
                 _ = outputPipe.fileHandleForReading.readDataToEndOfFile()
-                launched.forEach { $0.waitUntilExit() }
+                ended.wait()
                 try? outputPipe.fileHandleForReading.close()
                 DispatchQueue.main.async { completion(RarResult(code: -1, output: error.localizedDescription, cancelled: self.cancelled)) }
             }
@@ -598,10 +619,14 @@ final class RarJob {
             while true {
                 let data = outputPipe.fileHandleForReading.availableData
                 if data.isEmpty { break }
+                if let probe = sparseProbe, !cancelled, probe.shouldSwitch(),
+                   let process = processes.last, process.isRunning {
+                    process.terminate()
+                }
                 consume(data)
             }
             flushPartial()
-            processes.forEach { $0.waitUntilExit() }
+            ended.wait()
             let failure = processes.first { $0.terminationStatus > 1 || $0.terminationStatus < 0 }
             let code = failure?.terminationStatus ?? processes.map { $0.terminationStatus }.max() ?? 0
             if let failure, failure !== processes.last { output += "\nUpstream archive processing failed (\(failure.terminationStatus))." }

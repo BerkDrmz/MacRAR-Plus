@@ -35,9 +35,132 @@ func runMultipartChecks(root: URL) throws {
         check(true, "File verification can be cancelled between read buffers")
     }
 
+    let volumes = try (1...5).map { i -> URL in
+        let part = dir.appendingPathComponent("probe.part\(i).rar")
+        try (i == 1 ? payload : Data([UInt8(i)])).write(to: part)
+        return part
+    }
+    let serial = try ArchiveRevision.readParts(volumes, workers: 1, cancelled: { false })
+    let parallel = try ArchiveRevision.readParts(volumes, workers: 4, cancelled: { false })
+    check(parallel == serial && parallel.map(\.name) == volumes.map(\.lastPathComponent),
+          "Concurrent volume verification preserves every digest and the input order")
+    // Use the startup volume even if the project itself is on an external drive.
+    let scratch = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at: scratch, withIntermediateDirectories: false)
+    defer { try? fm.removeItem(at: scratch) }
+    let guarded = try volumes.map { source -> URL in
+        let target = scratch.appendingPathComponent(source.lastPathComponent)
+        try fm.copyItem(at: source, to: target)
+        return target
+    }
+    guard let watched = try ArchiveRevision.volumeURLs(guarded[0]) else { throw CocoaError(.fileReadUnknown) }
+    let monitor = try VolumeWatch(guarded[0], files: watched, cancellation: TaskCancellation())
+    try checkCompressedVolumes(in: scratch)
+    check(Ops.FinderRead(.test([guarded[0].path])) == nil &&
+          Ops.FinderRead(.extractHere([guarded[1].path])) == nil &&
+          Ops.FinderRead(.extractFolder(guarded.map(\.path))) == nil,
+          "Launch preparation only accepts a single first RAR volume for extraction")
+    let read = Ops.FinderRead(.extractFolder([guarded[0].path]))
+    check(read != nil && read?.ready.wait(timeout: .now() + 3) == .success && read?.listing == nil,
+          "Small volumes return to ordinary verification after launch preparation")
+    monitor.compareDuringExtraction()
+    try monitor.verify(TaskCancellation())
+    var protected = ArchiveInfo(path: guarded[0].path, kind: .rar, details: "", entries: [])
+    protected.volumeWatch = monitor
+    check(ArchiveSourceFiles(protected).contains(guarded[4]), "A watched later volume cannot be overwritten")
+    let extra = scratch.appendingPathComponent("probe.part6.rar")
+    try Data([6]).write(to: extra)
+    check(rejects { try monitor.check() }, "Detect new volumes during extraction")
+    try fm.removeItem(at: extra)
+    let stop = TaskCancellation()
+    stop.cancel()
+    check(rejects { try monitor.verify(stop) }, "Cancel pending final verification")
+    let originalDate = try FileRevision.read(guarded[4]).modified
+    let writer = try FileHandle(forWritingTo: guarded[4])
+    try writer.write(contentsOf: Data([42]))
+    try writer.close()
+    try fm.setAttributes([.modificationDate: originalDate], ofItemAtPath: guarded[4].path)
+    check(rejects { try monitor.check() }, "Detect same-length writes to later volumes with restored mtime")
+    check(rejects { try monitor.verify(TaskCancellation()) }, "A changed archive cannot pass final verification")
+    let sample = scratch.appendingPathComponent("sample.bin")
+    try Data([1, 2, 3]).write(to: sample)
+    let handle = try FileHandle(forWritingTo: sample)
+    try handle.seek(toOffset: 32 << 20)
+    try handle.write(contentsOf: Data([4, 5, 6]))
+    try handle.truncate(atOffset: (128 << 20) + 13)
+    try handle.close()
+    let stored = scratch.appendingPathComponent("stored.rar")
+    check(RarRunner.run(.rar, ["a", "-m0", "-ma5", "-ep", "-pCheck", "--", stored.path, sample.path]).ok,
+          "Build sparse stored RAR")
+    guard case .ok(let listing) = RarRunner.list(stored.path, password: "Check"),
+          let sparse = SparseRAR(listing) else { throw CocoaError(.fileReadCorruptFile) }
+    let destination = scratch.appendingPathComponent("restored")
+    try fm.createDirectory(at: destination, withIntermediateDirectories: false)
+    let restored = destination.appendingPathComponent("sample.bin")
+    let probe = SparseRAR.Probe(sparse, staging: destination)
+    check(!probe.shouldSwitch(), "Ignore a file before UnRAR creates it")
+    try payload.write(to: restored)
+    check(!probe.shouldSwitch(), "Wait until enough output is available for sampling")
+    let dense = try FileHandle(forWritingTo: restored)
+    try dense.seekToEnd()
+    for _ in 0..<7 { try dense.write(contentsOf: payload) }
+    try dense.close()
+    check(!probe.shouldSwitch() && !probe.triggered, "Dense output stays with the first UnRAR process")
+    try fm.removeItem(at: restored)
+    try fm.createSymbolicLink(at: restored, withDestinationURL: sample)
+    check(!SparseRAR.Probe(sparse, staging: destination).shouldSwitch(), "Never sample a symbolic link")
+    try fm.removeItem(at: restored)
+    let success = try sparse.extract(stored.path, into: destination, password: "Check", token: TaskCancellation()) { _ in }
+    check(success, "Sparse extraction succeeds with the correct password")
+    let holes = SparseRAR.Probe(sparse, staging: destination)
+    check(holes.shouldSwitch() && holes.triggered && !holes.shouldSwitch(),
+          "Switch only once when initial output contains many zero blocks")
+    var watchedListing = listing
+    watchedListing.volumeWatch = monitor
+    let stage = Ops.extractStages(info: watchedListing, names: nil, dest: destination.path, password: "Check", mode: .overwrite)[0]
+    let flags = RarRunner.makeProcess(stage.tool, stage.args, cwd: nil).arguments ?? []
+    check(flags.filter { $0.hasPrefix("-mt") } == ["-mt\(EnergyPolicy.verificationWorkers)"],
+          "Watched extraction supplies one energy-aware UnRAR thread limit")
+    check(try ContentRevision.read(restored).digest == ContentRevision.read(sample).digest,
+          "Preserve leading data, interior data and an unaligned trailing hole")
+    let status = try fileStatusWithoutFollowingLinks(restored)
+    check(status.st_blocks * 512 < 1 << 20 && status.st_size == (128 << 20) + 13, "Sparse output avoids allocating zero blocks")
+    check(try FileRevision.read(restored).modified == FileRevision.read(sample).modified, "Keep archive modification time")
+    try fm.removeItem(at: restored)
+    let bad = try sparse.extract(stored.path, into: destination, password: "Wrong", token: TaskCancellation()) { _ in }
+    check(!bad && !fm.fileExists(atPath: restored.path), "A failed stream leaves no output")
+    let cancel = TaskCancellation()
+    check(rejects { _ = try sparse.extract(stored.path, into: destination, password: "Check", token: cancel) { _ in cancel.cancel() } },
+          "Cancel a running sparse extraction")
+    check(!fm.fileExists(atPath: restored.path), "A cancelled stream leaves no output")
+    var unsafe = listing
+    unsafe.entries[0].name = "*.bin"
+    check(SparseRAR(unsafe) == nil, "Never stream a wildcard selection")
+    unsafe = listing
+    unsafe.details += ", solid"
+    check(SparseRAR(unsafe) == nil, "Use the original extraction path for solid archives")
+    let damaged = try FileHandle(forUpdating: stored)
+    try damaged.seek(toOffset: 64 << 20)
+    let byte = try damaged.read(upToCount: 1)![0]
+    try damaged.seek(toOffset: 64 << 20)
+    try damaged.write(contentsOf: Data([byte ^ 1]))
+    try damaged.close()
+    let corrupt = try sparse.extract(stored.path, into: destination, password: "Check", token: TaskCancellation()) { _ in }
+    check(!corrupt && !fm.fileExists(atPath: restored.path), "Discard full-length output when UnRAR reports corrupt data")
+    polls = 0
+    do {
+        _ = try ArchiveRevision.readParts(volumes, workers: 3) { polls += 1; return polls >= 2 }
+        check(false, "Cancelled verification returned partial results")
+    } catch let error as CocoaError where error.code == .userCancelled {
+        check(true, "Cancellation stops concurrent verification")
+    }
+    try fm.removeItem(at: volumes[3])
+    check(rejects { _ = try ArchiveRevision.readParts(volumes, workers: 4, cancelled: { false }) },
+          "Concurrent verification propagates a missing volume error")
+
     let big = dir.appendingPathComponent("A.bin")
     let tail = dir.appendingPathComponent("Z-son-ö.txt")
-    var bytes = Data(count: 180 * 1024)
+    var bytes = Data(count: 5 * 256 * 1024 + 153)
     bytes.withUnsafeMutableBytes { arc4random_buf($0.baseAddress!, $0.count) }
     try bytes.write(to: big)
     let note = Data("last volume".utf8)
@@ -48,7 +171,7 @@ func runMultipartChecks(root: URL) throws {
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         let options = CompressOptions(archivePath: folder.appendingPathComponent("valid." + format.ext).path,
                                       format: format, level: 0, password: password,
-                                      encryptNames: format.supportsEncryptNames, volumeSize: "32k")
+                                      encryptNames: format.supportsEncryptNames, volumeSize: "256k")
         var first = ""
         check(waitBool { done in
             Ops.compress(items: [big.path, tail.path], options: options, host: nil) { ok, path in
@@ -65,6 +188,98 @@ func runMultipartChecks(root: URL) throws {
             } else { check(false, "UnRAR did not request a password retry") }
         }
         guard case .ok(let listing) = RarRunner.list(first, password: password) else { throw CocoaError(.fileReadCorruptFile) }
+        if format.isRar {
+            let output = scratch.appendingPathComponent("store-reader")
+            let piped = try StoredRARCommand.listing(parts[0], password: password, token: TaskCancellation())
+            check(piped.headersEncrypted && piped.totalSize == listing.totalSize && piped.entries.map(\.name) == listing.entries.map(\.name),
+                  "Stored RAR command lists all volumes using the password pipe")
+            check(rejects { _ = try StoredRARCommand.listing(parts[0], password: "wrong", token: TaskCancellation()) },
+                  "Stored RAR command rejects an incorrect password from the pipe")
+            try fm.createDirectory(at: output, withIntermediateDirectories: false)
+            let native = try StoredRAR(info: listing, files: parts.reversed(), password: password, token: TaskCancellation())
+            try native.extract(to: output, workers: 4, token: TaskCancellation()) { _, _ in }
+            check(try Data(contentsOf: output.appendingPathComponent(big.lastPathComponent)) == bytes,
+                  "Stored RAR reader joins encrypted split file data in numeric order")
+            check(try Data(contentsOf: output.appendingPathComponent(tail.lastPathComponent)) == note,
+                  "Stored RAR reader preserves Unicode and discards only encryption padding")
+            check(rejects { _ = try StoredRAR(info: listing, files: parts, password: "wrong", token: TaskCancellation()) },
+                  "Stored RAR reader rejects a wrong password")
+            check(rejects { _ = try StoredRAR(info: listing, files: Array(parts.dropFirst()), password: password, token: TaskCancellation()) },
+                  "Stored RAR reader rejects missing volumes")
+            var unsupported = listing
+            unsupported.details += ", solid"
+            check(rejects { _ = try StoredRAR(info: unsupported, files: parts, password: password, token: TaskCancellation()) },
+                  "Solid RAR must stay on the bundled engine")
+            let cancelled = TaskCancellation()
+            let stopped = scratch.appendingPathComponent("cancelled-store")
+            try fm.createDirectory(at: stopped, withIntermediateDirectories: false)
+            check(rejects {
+                try native.extract(to: stopped, workers: 2, token: cancelled) { _, _ in cancelled.cancel() }
+            } && cancelled.cancelled && !fm.fileExists(atPath: stopped.appendingPathComponent(tail.lastPathComponent).path),
+                  "Cancelling a stored RAR drains writes and skips remaining files")
+            let blocked = scratch.appendingPathComponent("linked-store")
+            try fm.createDirectory(at: blocked, withIntermediateDirectories: false)
+            try fm.createSymbolicLink(at: blocked.appendingPathComponent(big.lastPathComponent), withDestinationURL: tail)
+            check(rejects { try native.extract(to: blocked, workers: 2, token: TaskCancellation()) { _, _ in } }
+                  && (try? Data(contentsOf: tail)) == note, "Stored RAR writer refuses existing output links")
+            let copies = try parts.map { part -> URL in
+                let copy = scratch.appendingPathComponent(part.lastPathComponent)
+                try fm.copyItem(at: part, to: copy)
+                return copy
+            }
+            func freshFolder(_ destination: URL, _ token: TaskCancellation, onProgress: () -> Void) throws -> URL {
+                let family = try ArchiveRevision.volumeURLs(copies[0])!
+                let watch = try VolumeWatch(copies[0], files: family, cancellation: token)
+                return try StoredRARCommand.publish(listing, destination: destination, watch: watch,
+                                                    password: password, workers: 2, token: token) { _, _ in
+                    onProgress()
+                }
+            }
+            let fresh = scratch.appendingPathComponent("new-folder")
+            var prefix = Data(try Data(contentsOf: copies[0]).prefix(46))
+            check(StoredRAR.needsHeaderPassword(prefix), "Recognize a validated encrypted RAR header before listing")
+            prefix[8] ^= 1
+            check(!StoredRAR.needsHeaderPassword(prefix) && !StoredRAR.needsHeaderPassword(Data(prefix.prefix(15))),
+                  "Damaged and truncated headers stay on the normal listing path")
+            let stop = TaskCancellation()
+            check(rejects { _ = try freshFolder(fresh, stop) { stop.cancel() } } && stop.cancelled &&
+                  !fm.fileExists(atPath: fresh.path), "Cancelled Finder extraction leaves no new folder")
+            let marker = fresh.appendingPathComponent("existing")
+            check(rejects {
+                _ = try freshFolder(fresh, TaskCancellation()) {
+                    if !fm.fileExists(atPath: fresh.path) {
+                        try? fm.createDirectory(at: fresh, withIntermediateDirectories: false)
+                        try? note.write(to: marker)
+                    }
+                }
+            } && (try? Data(contentsOf: marker)) == note && (try? fm.contentsOfDirectory(atPath: fresh.path)) == ["existing"],
+                  "Exclusive Finder publish preserves a folder created while extracting")
+            try fm.removeItem(at: fresh)
+            let published = try freshFolder(fresh, TaskCancellation()) {}
+            check(try Data(contentsOf: published.appendingPathComponent(big.lastPathComponent)) == bytes,
+                  "Fresh Finder folder contains the verified file")
+            check(try !fm.contentsOfDirectory(atPath: scratch.path).contains(where: { $0.hasPrefix(".macrarplus-stage-") }),
+                  "Finder publish removes all staging folders on success, cancellation and collision")
+            let damagedReader = try StoredRAR(info: listing, files: copies, password: password, token: TaskCancellation())
+            let modified = try FileHandle(forUpdating: copies[1])
+            try modified.seek(toOffset: 4096)
+            let original = try modified.read(upToCount: 1)![0]
+            try modified.seek(toOffset: 4096)
+            try modified.write(contentsOf: Data([original ^ 1]))
+            let invalid = scratch.appendingPathComponent("corrupt-store")
+            try fm.createDirectory(at: invalid, withIntermediateDirectories: false)
+            check(rejects { try damagedReader.extract(to: invalid, workers: 2, token: TaskCancellation()) { _, _ in } },
+                  "A changed packed CRC prevents publishing stored RAR output")
+            try modified.close()
+            let badHeader = try FileHandle(forUpdating: copies[0])
+            try badHeader.seek(toOffset: 8)
+            let firstCRC = try badHeader.read(upToCount: 1)![0]
+            try badHeader.seek(toOffset: 8)
+            try badHeader.write(contentsOf: Data([firstCRC ^ 1]))
+            try badHeader.close()
+            check(rejects { _ = try StoredRAR(info: listing, files: copies, password: password, token: TaskCancellation()) },
+                  "Stored RAR checks header CRC before writing")
+        }
         if format == .sevenZip {
             check(listing.headersEncrypted, "Cached 7z password preserves encrypted header status")
             check(listing.entries.filter { $0.size > 0 }.allSatisfy { $0.compression.hasPrefix("Copy") },

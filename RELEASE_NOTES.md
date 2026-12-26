@@ -1,3 +1,33 @@
+# MacRAR Plus 2.4.14
+
+Direct archive commands now return 0 on success and 1 on failure or cancellation. Extraction and integrity checks process the rest of a batch after an error. Missing compression inputs prevent partial archives. Later Finder requests preserve the original command result and open document sessions. Build 28.
+
+This release includes the Finder and multipart improvements from 2.4.8 through 2.4.13. The extraction-only helper is based on UnRAR 7.30 and is covered by the [UnRAR license](Accelerator/unrar-license.txt).
+
+# MacRAR Plus 2.4.13
+
+Finder uses a modified UnRAR 7.30 decoder for eligible compressed RAR5 volumes. Consecutive literals and disjoint matches can be copied in batches while preserving solid dictionary order. Verified new folders use exclusive publication. Existing folders retain collision handling. Build 27.
+
+# MacRAR Plus 2.4.12
+
+Finder recognizes supported encrypted RAR5 headers before the first listing and publishes verified, fresh folders with a single exclusive rename. The standard collision flow remains available for existing destinations. Short operations avoid opening a progress window. Build 26.
+
+# MacRAR Plus 2.4.11
+
+Finder can extract eligible stored RAR5 volumes using a bounded pipeline with sequential writes, CRC checks and sparse output. UnRAR supplies the independent listing and supports other extraction profiles. The optional `--extract-stored` command publishes a new folder exclusively, without loading the window interface. Build 25.
+
+# MacRAR Plus 2.4.10
+
+Finder extraction now starts with the normal UnRAR writer. Samples of the staged output can trigger sparse extraction. Dense files no longer pay for a separate streaming attempt. Eligible single-archive launches can start verification and listing while AppKit loads. Short preparation and commit tasks avoid unnecessary windows. Build 24.
+
+# MacRAR Plus 2.4.9
+
+On AC power, Finder extraction can overlap two full SHA-256 passes with listing and extraction of large multipart RAR files on the startup disk. Kernel file events, identity, timestamps and volume membership are checked before publishing. Eligible stored RAR5 files with long runs of zeros can be written as sparse files. Build 23.
+
+# MacRAR Plus 2.4.8
+
+Verify large local archive volumes concurrently on AC power. Each part still receives a full SHA-256 check, and the original volume order is retained. Battery power, Low Power Mode, thermal constraints and an explicit Energy saver selection keep verification serial. Build 22.
+
 # MacRAR Plus 2.4.7
 
 Finder extraction now verifies the opening snapshot once at extraction preflight, covering both listing and preflight. This saves one full read of every volume. The final comparison before committing files and the checks for existing document listings remain in place. Build 21.

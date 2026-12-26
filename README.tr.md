@@ -1,5 +1,19 @@
 # MacRAR Plus
 
+**2.4.14** komut satırından çalıştırılan arşiv işlemleri başarısız olduğunda veya iptal edildiğinde 1 döndürür. [Sürüm notları ve kullanım](docs/plus/2.4.14.tr.md)
+
+**2.4.13** Finder’da sıkıştırılmış çok parçalı RAR5 ve solid arşivlerin çıkartılmasını hızlandırır. [Sürüm ve derleme notları](docs/plus/2.4.13.tr.md)
+
+**2.4.12** Finder’dan yeni klasöre çıkartırken uygun arşivlerde gereksiz listelemeyi ve dosyaları tek tek taşıma adımını kaldırır. [Sürüm notları](docs/plus/2.4.12.tr.md)
+
+**2.4.11** uygun çok parçalı RAR5 arşivlerinde dosya verisini MacRAR Plus’ın kendi motoruyla çıkartır. [Sürüm notları ve komut kullanımı](docs/plus/2.4.11.tr.md)
+
+**2.4.10** Finder’dan uygun RAR arşivlerini çıkartırken dolu dosyaları baştan okumadan standart çıkartmayı sürdürür. [Sürüm notları](docs/plus/2.4.10.tr.md)
+
+**2.4.9** Finder’dan büyük, çok parçalı RAR dosyalarını çıkartırken doğrulamayı aynı anda yürütür. Uygun dosyalarda boş bölgeleri diske yazmadan korur. [Sürüm notları](docs/plus/2.4.9.tr.md)
+
+**2.4.8** Mac elektriğe bağlıyken başlangıç diskindeki büyük arşivlerin parçalarını aynı anda doğrulayabilir. [Sürüm notları](docs/plus/2.4.8.tr.md)
+
 **[MacRAR Plus 2.4.7](https://github.com/BerkDrmz/MacRAR-Plus/releases/tag/v2.4.7)** Finder’dan çıkartırken her arşivi bir kez daha baştan sona okuma gereğini ortadan kaldırır. Bu iyileştirme çok parçalı arşivlerde de geçerlidir. [Sürüm notları](docs/plus/2.4.7.tr.md)
 
 **2.4.6** büyük ZIP ve 7z işlemlerinde ilerleme göstergesini güncel tutar. [Sürüm notları](docs/plus/2.4.6.tr.md)

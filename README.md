@@ -1,5 +1,19 @@
 # MacRAR Plus
 
+**2.4.14** returns exit code 1 when an archive command fails or is cancelled. Batch extraction and integrity checks continue after an error and report the overall result. [Turkish release notes](docs/plus/2.4.14.tr.md)
+
+**2.4.13** accelerates compressed multipart RAR5 extraction in Finder, including solid archives. Builds use the [UnRAR source](https://www.rarlab.com/rar_add.htm) under its [own license](Accelerator/unrar-license.txt). Cache the pinned source in `tools/unrarsrc-7.3.3.tar.gz` for offline builds. [Turkish release notes](docs/plus/2.4.13.tr.md)
+
+**2.4.12** shares the native, exclusive new-folder extraction path with Finder and avoids an extra listing for supported password-protected headers. [Release notes in Turkish](docs/plus/2.4.12.tr.md)
+
+**2.4.11** adds a native data path for eligible multipart RAR5 stored files and a noninteractive `--extract-stored` mode. [Release notes in Turkish](docs/plus/2.4.11.tr.md)
+
+**2.4.10** avoids starting UnRAR twice for dense stored files during eligible Finder extractions. [Release notes in Turkish](docs/plus/2.4.10.tr.md)
+
+**2.4.9** overlaps verification with Finder extraction for large local multipart RAR files on AC power and avoids writing long runs of zeros in eligible stored files. [Release notes in Turkish](docs/plus/2.4.9.tr.md)
+
+**2.4.8** verifies large local archive volumes in parallel on AC power. [Release notes in Turkish](docs/plus/2.4.8.tr.md)
+
 **[MacRAR Plus 2.4.7](https://github.com/BerkDrmz/MacRAR-Plus/releases/tag/v2.4.7)** removes one full archive read from Finder extraction, including multipart archives. [Release notes in Turkish](docs/plus/2.4.7.tr.md)
 
 **2.4.6** keeps progress moving during long ZIP and 7z operations. [Release notes in Turkish](docs/plus/2.4.6.tr.md)
