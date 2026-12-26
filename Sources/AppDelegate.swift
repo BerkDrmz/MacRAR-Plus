@@ -35,6 +35,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var pendingCommand: Command?
     var pendingFiles: [String] = []
     private var launched = false
+    private var finderQueue: [Command] = []
+    private var commandRunning = false
     var headless: Bool { pendingCommand != nil }
 
     static func isArchive(_ path: String) -> Bool { Formats.isArchive(path) }
@@ -49,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if ProcessInfo.processInfo.environment["MACRAR_DEBUG_ABOUT"] != nil { showAbout(nil) }
         if let cmd = pendingCommand {
             NSApp.activate(ignoringOtherApps: true)
+            commandRunning = true
             runCommand(cmd)
             return
         }
@@ -60,17 +63,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             handleOpen(files)
         }
         NSApp.activate(ignoringOtherApps: true)
+        scheduleFinderCommand()
     }
 
     func application(_ sender: NSApplication, open urls: [URL]) {
         if urls.count == 1, let url = urls.first, !url.isFileURL {
-            // A Finder action always uses a fresh instance. A URL cannot
-            // terminate or replace an already running document session.
-            guard !launched, pendingCommand == nil, pendingFiles.isEmpty,
-                  let request = FinderRequest.consumeLink(url) else { return }
-            pendingCommand = Command(finder: request.action, files: request.paths)
+            receiveFinderLink(url)
         } else if !urls.isEmpty && urls.allSatisfy(\.isFileURL) {
             application(sender, openFiles: urls.map { $0.path })
+        }
+    }
+
+    // Launch Services can deliver the URL on either side of didFinishLaunching.
+    // Only a verified one-use request supplies the action and paths.
+    func receiveFinderLink(_ url: URL, in inbox: URL = FinderRequest.inbox) {
+        guard let request = FinderRequest.consumeLink(url, in: inbox) else { return }
+        let command = Command(finder: request.action, files: request.paths)
+        if !launched, pendingCommand == nil, pendingFiles.isEmpty {
+            pendingCommand = command
+        } else {
+            finderQueue.append(command)
+            scheduleFinderCommand()
+        }
+    }
+
+    private func scheduleFinderCommand() {
+        guard launched, !commandRunning, !finderQueue.isEmpty else { return }
+        commandRunning = true
+        // Leave the Apple event handler before displaying any modal panels.
+        DispatchQueue.main.async { [weak self] in self?.runNextFinderCommand() }
+    }
+
+    private func runNextFinderCommand() {
+        if NSApp.modalWindow != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.runNextFinderCommand() }
+            return
+        }
+        runCommand(finderQueue.removeFirst())
+    }
+
+    private func commandFinished() {
+        commandRunning = false
+        if !finderQueue.isEmpty {
+            scheduleFinderCommand()
+        } else if headless {
+            // Never quit a document session when a Finder action finishes.
+            pendingCommand = nil
+            if windows.isEmpty && queuedFiles.isEmpty && !TaskCenter.shared.hasActiveTasks { NSApp.terminate(nil) }
         }
     }
 
@@ -106,7 +145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if TaskCenter.shared.hasActiveTasks {
+        if commandRunning || !finderQueue.isEmpty || TaskCenter.shared.hasActiveTasks {
             Dialogs.info(P("İşlem devam ediyor", "Operation in progress"), P("Verilerin korunması için işlem tamamlandığında çıkın veya önce işlem penceresinden iptal edin.", "Wait until the operation finishes, or cancel it from the operation window before quitting."))
             return .terminateCancel
         }
@@ -163,7 +202,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let wc: ArchiveWindowController
-        if let reuse, reuse.info == nil {
+        // A loading window already owns a path even before its listing is ready.
+        if let reuse, reuse.info == nil, reuse.archivePath == nil {
             wc = reuse
         } else if let empty = windows.first(where: { $0.info == nil && $0.archivePath == nil }) {
             wc = empty
@@ -197,11 +237,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func runCommand(_ cmd: Command) {
         switch cmd {
         case .setDefault:
-            setDefaultHandler { _ in NSApp.terminate(nil) }
+            setDefaultHandler { [weak self] _ in self?.commandFinished() }
         case .installQuickActions:
             let n = QuickActions.installAll()
             print("\(n) hızlı eylem kuruldu: \(QuickActions.servicesDir)")
-            NSApp.terminate(nil)
+            commandFinished()
         case .extractHere(let a):
             processArchives(Self.dedupeVolumes(a), dest: { ($0 as NSString).deletingLastPathComponent })
         case .extractFolder(let a):
@@ -211,14 +251,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let first = list.first,
                   let d = Dialogs.chooseFolder(title: L("Nereye çıkartılsın?"), prompt: L("Çıkart"),
                                                initial: (first as NSString).deletingLastPathComponent) else {
-                NSApp.terminate(nil); return
+                commandFinished(); return
             }
             processArchives(list, dest: { _ in d })
         case .test(let a):
             testArchives(Self.dedupeVolumes(a))
         case .compress(let items, let format):
             let existing = items.filter { FileManager.default.fileExists(atPath: $0) }
-            guard !existing.isEmpty else { NSApp.terminate(nil); return }
+            guard !existing.isEmpty else { commandFinished(); return }
             var opts = CompressOptions(archivePath: CompressOptions.defaultArchivePath(for: existing, format: format), format: format)
             // Hata ayıklama: MACRAR_DEBUG_FORMAT=zip|7z|tar.gz… ve MACRAR_DEBUG_PASSWORD ile biçim/şifre seçimi
             if let f = ProcessInfo.processInfo.environment["MACRAR_DEBUG_FORMAT"],
@@ -228,11 +268,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 opts.password = ProcessInfo.processInfo.environment["MACRAR_DEBUG_PASSWORD"]
                 opts.encryptNames = ProcessInfo.processInfo.environment["MACRAR_DEBUG_ENCNAMES"] != nil
             }
-            Ops.compress(items: existing, options: opts, host: nil) { _, _ in NSApp.terminate(nil) }
+            Ops.compress(items: existing, options: opts, host: nil) { [weak self] _, _ in self?.commandFinished() }
         case .compressDialog(let items):
             let existing = items.filter { FileManager.default.fileExists(atPath: $0) }
-            guard !existing.isEmpty else { NSApp.terminate(nil); return }
-            compressWithDialog(items: existing, host: nil) { _ in NSApp.terminate(nil) }
+            guard !existing.isEmpty else { commandFinished(); return }
+            compressWithDialog(items: existing, host: nil) { [weak self] _ in self?.commandFinished() }
         }
     }
 
@@ -242,8 +282,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var best: [String: (Int, String)] = [:]
         var order: [String] = []
         var result: [String] = []
+        var seen = Set<String>()
         for raw in paths {
             let p = Formats.firstVolume(raw)
+            guard seen.insert(p).inserted else { continue }
             let ns = p as NSString
             if let m = regex.firstMatch(in: p, range: NSRange(location: 0, length: ns.length)) {
                 let partRAR = m.range(at: 2).location != NSNotFound
@@ -265,28 +307,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func processArchives(_ archives: [String], dest: @escaping (String) -> String, index: Int = 0) {
-        guard index < archives.count else { NSApp.terminate(nil); return }
+        guard index < archives.count else { commandFinished(); return }
         let a = archives[index]
-        var pw: String? = nil
-        guard let info = Ops.listInteractive(archive: a, password: &pw) else {
-            processArchives(archives, dest: dest, index: index + 1)
-            return
-        }
-        Ops.extract(info: info, names: nil, dest: dest(a), password: pw, host: nil) { [weak self] _, _ in
+        Ops.extractForCommand(a, dest: dest(a)) { [weak self] _ in
             self?.processArchives(archives, dest: dest, index: index + 1)
         }
     }
 
     private func testArchives(_ archives: [String], index: Int = 0) {
-        guard index < archives.count else { NSApp.terminate(nil); return }
+        guard index < archives.count else { commandFinished(); return }
         let a = archives[index]
-        var pw: String? = nil
-        guard let info = Ops.listInteractive(archive: a, password: &pw) else {
-            testArchives(archives, index: index + 1)
-            return
-        }
-        Ops.test(info: info, password: pw, host: nil) { [weak self] _, _ in
-            self?.testArchives(archives, index: index + 1)
+        Ops.listForCommand(a) { [weak self] info, pw in
+            guard let self else { return }
+            guard let info else {
+                self.testArchives(archives, index: index + 1)
+                return
+            }
+            Ops.test(info: info, password: pw, host: nil) { [weak self] _, _ in
+                self?.testArchives(archives, index: index + 1)
+            }
         }
     }
 

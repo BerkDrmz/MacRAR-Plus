@@ -105,27 +105,35 @@ enum Ops {
 
     // MARK: Listeleme (şifre döngüsüyle)
 
-    /// Arşivi listeler; gerekirse şifre sorar. İptalde nil döner.
-    static func listInteractive(archive: String, password: inout String?) -> ArchiveInfo? {
-        var wrong = false
-        while true {
-            switch RarRunner.list(archive, password: password) {
-            case .ok(var info):
-                do { try ArchiveSafety.validateEntries(info.entries) } catch { Dialogs.error(P("Arşiv güvenlik kontrolü", "Archive safety check"), error.localizedDescription); return nil }
-                if wrong { info.headersEncrypted = true }   // şifre olmadan listelenemedi
-                return info
-            case .wrongPassword:
-                guard let pw = Dialogs.askPassword(archiveName: name(archive), wrong: wrong) else { return nil }
-                password = pw
-                wrong = true
-            case .error(let r):
-                if r.notArchive {
-                    Dialogs.error(L("Arşiv açılamadı"), LF("\"%@\" desteklenen bir arşiv değil.", name(archive)))
-                } else {
-                    Dialogs.error(L("Arşiv açılamadı"), r.errorSummary)
-                }
-                return nil
-            }
+    private enum ListingVerification { case afterParsing, atExtractionPreflight }
+
+    static func listForCommand(_ archive: String, completion: @escaping (ArchiveInfo?, String?) -> Void) {
+        listForCommand(archive, verification: .afterParsing, completion: completion)
+    }
+
+    /// Keep the listing private until extract's first step checks the full opening
+    /// revision. This one scan covers both listing and extraction preflight.
+    static func extractForCommand(_ archive: String, dest: String, completion: @escaping (Bool) -> Void) {
+        listForCommand(archive, verification: .atExtractionPreflight) { info, password in
+            guard let info, info.revision != nil else { completion(false); return }
+            extract(info: info, names: nil, dest: dest, password: password, host: nil) { ok, _ in completion(ok) }
+        }
+    }
+
+    /// Finder commands have no document window to display loading or cancellation.
+    private static func listForCommand(_ archive: String, verification: ListingVerification,
+                                       completion: @escaping (ArchiveInfo?, String?) -> Void) {
+        let token = TaskCancellation()
+        let panel = ProgressPanel(title: P("Arşiv okunuyor", "Reading archive"))
+        panel.setFile(name(archive))
+        panel.onCancel = { token.cancel() }
+        let show = DispatchWorkItem { panel.show(on: nil) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: show)
+        startListing(archive: archive, password: nil, triedPassword: false, cancellation: token, verification: verification) { info, password in
+            show.cancel()
+            panel.onCancel = nil
+            panel.dismiss()
+            completion(info, password)
         }
     }
 
@@ -134,10 +142,18 @@ enum Ops {
     static func listAsync(archive: String, password: String?, triedPassword: Bool = false,
                           cancellation: TaskCancellation = TaskCancellation(),
                           completion: @escaping (ArchiveInfo?, String?) -> Void) -> TaskCancellation {
+        startListing(archive: archive, password: password, triedPassword: triedPassword,
+                     cancellation: cancellation, verification: .afterParsing, completion: completion)
+        return cancellation
+    }
+
+    private static func startListing(archive: String, password: String?, triedPassword: Bool,
+                                     cancellation: TaskCancellation, verification: ListingVerification,
+                                     completion: @escaping (ArchiveInfo?, String?) -> Void) {
         // Open through the application first so macOS file-access consent is
         // attributed to the app, before its bundled engine touches the archive.
         let accessID = TaskCenter.shared.begin { cancellation.cancel() }
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let access = Result { () throws -> ArchiveRevision in
                 try cancellation.check()
                 let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: archive))
@@ -147,29 +163,30 @@ enum Ops {
                 return try ArchiveRevision.read(URL(fileURLWithPath: archive), cancelled: { cancellation.cancelled })
             }
             DispatchQueue.main.async {
+                TaskCenter.shared.finish(accessID)
                 switch access {
                 case .success(let revision):
-                    listAccessibleAsync(archive: archive, password: password, triedPassword: triedPassword, revision: revision, cancellation: cancellation, completion: completion)
+                    listAccessibleAsync(archive: archive, password: password, triedPassword: triedPassword, revision: revision,
+                                        verification: verification, cancellation: cancellation, completion: completion)
                 case .failure(let error):
                     ArchiveLibrary.shared.record(P("Arşiv okuma", "Archive listing"), archive: archive, success: false, detail: error.localizedDescription, cancelled: (error as? CocoaError)?.code == .userCancelled)
                     if (error as? CocoaError)?.code != .userCancelled { Dialogs.error(L("Arşiv açılamadı"), error.localizedDescription) }
                     completion(nil, password)
                 }
-                TaskCenter.shared.finish(accessID)
             }
         }
-        return cancellation
     }
 
     @discardableResult
     private static func listAccessibleAsync(archive: String, password: String?, triedPassword: Bool,
-                                           revision: ArchiveRevision,
+                                           revision: ArchiveRevision, verification: ListingVerification,
                                            cancellation: TaskCancellation,
                                            completion: @escaping (ArchiveInfo?, String?) -> Void) -> TaskCancellation {
         let job = RarJob(); job.capturesListing = true
         cancellation.onCancel { job.cancel() }
         let taskID = TaskCenter.shared.begin { cancellation.cancel() }
-        job.start(stages: RarRunner.listStages(archive, password: password)) { result in
+        let probe = !triedPassword && Formats.probeSevenZipHeaders(archive, password: password)
+        job.start(stages: RarRunner.listStages(archive, password: probe ? nil : password, volumeCount: revision.parts.count)) { result in
             cancellation.clearHandler()
             guard !cancellation.cancelled, !result.cancelled else {
                 TaskCenter.shared.finish(taskID)
@@ -178,12 +195,15 @@ enum Ops {
             }
             if result.wrongPassword {
                 TaskCenter.shared.finish(taskID)
-                guard let pw = Dialogs.askPassword(archiveName: name(archive), wrong: triedPassword) else {
+                guard let pw = probe ? password : Dialogs.askPassword(archiveName: name(archive), wrong: triedPassword) else {
                     cancellation.cancel()
                     ArchiveLibrary.shared.record(P("Arşiv okuma", "Archive listing"), archive: archive, success: false, detail: P("Şifre girişi iptal edildi.", "Password entry cancelled."), cancelled: true)
                     completion(nil, password); return
                 }
-                listAsync(archive: archive, password: pw, triedPassword: true, cancellation: cancellation, completion: completion)
+                // Keep the original snapshot across retries. The final full
+                // comparison still rejects any change during the password prompt.
+                listAccessibleAsync(archive: archive, password: pw, triedPassword: true, revision: revision,
+                                    verification: verification, cancellation: cancellation, completion: completion)
                 return
             }
             guard result.ok else {
@@ -191,15 +211,22 @@ enum Ops {
                 ArchiveLibrary.shared.record(P("Arşiv okuma", "Archive listing"), archive: archive, success: false, detail: result.errorSummary)
                 Dialogs.error(L("Arşiv açılamadı"), result.errorSummary); completion(nil, password); return
             }
-            DispatchQueue.global(qos: .utility).async {
+            DispatchQueue.global(qos: .userInitiated).async {
                 let parsed = Result { () throws -> ArchiveInfo in
                     try cancellation.check()
-                    var info = Formats.kind(of: archive) == .rar ? RarRunner.parseRarListing(result.output, path: archive) : RarRunner.parse7zListing(result.output, path: archive)
-                    guard try ArchiveRevision.read(URL(fileURLWithPath: archive), cancelled: { cancellation.cancelled }) == revision else {
-                        throw ArchiveSafetyError(message: P("Arşiv okuma sırasında değişti; listeyi yeniden yükleyin.", "Archive changed while listing; reload it."))
+                    var info: ArchiveInfo
+                    if Formats.kind(of: archive) == .rar {
+                        info = try RarRunner.parseRarListing(result.output, path: archive)
+                    } else {
+                        info = RarRunner.parse7zListing(result.output, path: archive)
+                    }
+                    if verification == .afterParsing {
+                        guard try ArchiveRevision.read(URL(fileURLWithPath: archive), cancelled: { cancellation.cancelled }) == revision else {
+                            throw ArchiveSafetyError(message: P("Arşiv okuma sırasında değişti; listeyi yeniden yükleyin.", "Archive changed while listing; reload it."))
+                        }
+                        try ArchiveSafety.validateEntries(info.entries)
                     }
                     info.revision = revision
-                    try ArchiveSafety.validateEntries(info.entries)
                     try cancellation.check()
                     if triedPassword { info.headersEncrypted = true }
                     return info
@@ -269,22 +296,23 @@ enum Ops {
                 guard try ArchiveRevision.read(URL(fileURLWithPath: info.path), cancelled: { token.cancelled }) == revision else { throw ArchiveSafetyError(message: P("Arşiv değişti. Listeyi yeniden yükleyin.", "Archive changed. Reload the listing.")) }
             }
             try ArchiveSafety.validateEntries(info.entries)
-            try ArchiveSafety.validateSelection(info, names: names)
-            let entries = ArchiveSafety.selectedEntries(info, names: names)
+            let resolved = try ArchiveSafety.validateSelection(info, names: names)
+            let entries = ArchiveSafety.selectedEntries(info, names: resolved)
             try ArchiveSafety.validateDestination(dest, entries: entries, cancelled: { token.cancelled })
-            return try ArchiveCollision.find(entries: entries, destination: dest)
+            let collisions = try ArchiveCollision.find(entries: entries, destination: dest, protecting: info)
+            return (collisions, resolved)
         }) { result in
             switch result {
             case .failure(let error):
                 ArchiveLibrary.shared.record(P("Çıkarma", "Extraction"), archive: info.path, success: false, detail: error.localizedDescription, cancelled: (error as? CocoaError)?.code == .userCancelled)
                 if (error as? CocoaError)?.code != .userCancelled { Dialogs.error(P("Çıkarma engellendi", "Extraction blocked"), error.localizedDescription) }
                 completion(false, password)
-            case .success(let collisions):
+            case .success(let (collisions, resolved)):
                 guard let policies = CollisionDialog.run(collisions) else {
                     ArchiveLibrary.shared.record(P("Çıkarma", "Extraction"), archive: info.path, success: false, detail: P("Çakışma kararı iptal edildi.", "Collision decision cancelled."), cancelled: true)
                     completion(false, password); return
                 }
-                extractAfterPreflight(info: info, names: names, dest: dest, password: password, host: host, quiet: quiet, policies: policies, completion: completion)
+                extractAfterPreflight(info: info, names: resolved, dest: dest, password: password, host: host, quiet: quiet, policies: policies, completion: completion)
             }
         }
     }
@@ -334,7 +362,7 @@ enum Ops {
                 }
                 try ArchiveSafety.validateExtracted(staging, entries: ArchiveSafety.selectedEntries(info, names: names))
                 let canonicalPolicies = Dictionary(policies.map { (ArchiveSafety.relativePath($0.key), $0.value) }, uniquingKeysWith: { _, last in last })
-                try ArchiveSafety.commit(staging: staging, destination: destination, rename: mode == .rename, skip: mode == .skip, policies: canonicalPolicies, requireCollisionDecision: true, cancelled: { token.cancelled })
+                try ArchiveSafety.commit(staging: staging, destination: destination, rename: mode == .rename, skip: mode == .skip, policies: canonicalPolicies, requireCollisionDecision: true, protecting: info, cancelled: { token.cancelled })
             }) { result in
                 switch result {
                 case .success:
@@ -422,10 +450,15 @@ enum Ops {
 
     private static func compressPrepared(items: [String], options: CompressOptions, existingEncrypted: Bool, host: NSWindow?, completion: @escaping (Bool, String) -> Void) {
         var o = options
+        // A new file may retain the /private prefix even when its existing source directory does not.
+        func comparisonPath(_ path: String) -> String {
+            let url = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
+            return ArchiveSafety.normalizedSystemPath(url.path)
+        }
+        let output = comparisonPath(o.archivePath)
         if items.contains(where: { item in
-            let source = URL(fileURLWithPath: item).standardizedFileURL.resolvingSymlinksInPath().path
-            let output = URL(fileURLWithPath: o.archivePath).standardizedFileURL.resolvingSymlinksInPath().path
-            return output == source || (isDirectoryPath(source) && output.hasPrefix(source + "/"))
+            let source = comparisonPath(item)
+            return output == source || (isDirectoryPath(source) && output.hasPrefix(source == "/" ? "/" : source + "/"))
         }) {
             Dialogs.error(P("Kaynaklar korunuyor", "Source files protected"), P("Arşivi kaynak klasörün dışında kaydedin.", "Save the archive outside the source folder."))
             completion(false, o.archivePath); return

@@ -324,8 +324,10 @@ check(RarRunner.makeProcess(.rar, ["a", "--", "/tmp/out.rar"], cwd: nil).argumen
 EnergyPolicy.mode = savedEnergy
 try runDeepRegressions(root: root)
 try runConsolidatedRegressions(root: root)
+try runMultipartChecks(root: root)
 try runFinalAuditRegressions(root: root)
 try runWorkspaceFeatureRegressions(root: root)
 try runFinderMenuChecks()
+try runArchiveWorkflowChecks(root: root)
 check(!TaskCenter.shared.hasActiveTasks, "No processing tasks remain after completion")
 print("\n\(checks) checks passed")

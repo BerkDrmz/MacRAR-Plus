@@ -1,5 +1,13 @@
 # MacRAR Plus
 
+**[MacRAR Plus 2.4.7](https://github.com/BerkDrmz/MacRAR-Plus/releases/tag/v2.4.7)** Finder’dan çıkartırken her arşivi bir kez daha baştan sona okuma gereğini ortadan kaldırır. Bu iyileştirme çok parçalı arşivlerde de geçerlidir. [Sürüm notları](docs/plus/2.4.7.tr.md)
+
+**2.4.6** büyük ZIP ve 7z işlemlerinde ilerleme göstergesini güncel tutar. [Sürüm notları](docs/plus/2.4.6.tr.md)
+
+**2.4.3** ZIP açarken dosyanın ve üst klasörlerinin genişletilmiş özniteliklerini beklemeden dosya bilgilerini denetler. [Sürüm notları](docs/plus/2.4.3.tr.md)
+
+**2.4.1** birden fazla arşivi ayrı pencerelerde açar. Büyük listelerde arama arka planda çalışır. Sonuçlarda bir klasöre çift tıklayınca klasör, arşivdeki yerinde açılır. Çıkartma sırasında kaynak arşiv ve parçaları korunur. [Sürüm notları](docs/plus/2.4.1.tr.md)
+
 **[MacRAR Plus 2.4.0](https://github.com/BerkDrmz/MacRAR-Plus/releases/tag/v2.4.0)** ile Finder’da sağ tıklayıp doğrudan ZIP veya RAR oluşturabilir ve arşivleri çıkartabilirsiniz. Uygulama içinde [yalnızca aramanızla eşleşen dosyaları çıkartabilirsiniz](docs/plus/2.4.0.tr.md). Örneğin `ext:pdf` yazıp **Eşleşenleri çıkart…** düğmesine bastığınızda PDF dosyaları klasör yapısıyla birlikte çıkartılır.
 
 MacRAR'ın arşiv motorunu koruyan, Mac için geliştirilmiş bir sürüm. Swift/AppKit dosya listesi, SwiftUI çalışma alanı ve yerel Quick Look önizlemesi kullanır. Dosyalar ağ üzerinden gönderilmez.

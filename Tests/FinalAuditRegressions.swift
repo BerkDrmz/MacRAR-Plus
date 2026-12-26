@@ -78,7 +78,9 @@ func runFinalAuditRegressions(root: URL) throws {
         check(injected && !errorText.isEmpty, "Concurrent rollback conflict is reported: " + mode)
         check(try changed != nil && (mode == "folder-add" ? isDirectoryPath(changed!.path) : String(contentsOf: changed!) == "external"), "Rollback retains the exact external change: " + mode)
         let recovery = try fm.contentsOfDirectory(at: target, includingPropertiesForKeys: nil).first { $0.lastPathComponent.hasPrefix(".macrarplus-rollback-") }
-        check(recovery != nil && errorText.contains(recovery!.path), "Recovery path is retained and included in the error: " + mode)
+        // Directory enumeration can return /private/var for a destination under /var.
+        let reportedRecovery = recovery.map { target.appendingPathComponent($0.lastPathComponent).path }
+        check(reportedRecovery.map { errorText.contains($0) } == true, "Recovery path is retained and included in the error: " + mode)
         check(fm.fileExists(atPath: recovery!.appendingPathComponent("Recovery.txt").path), "Recovery copies include destination mapping: " + mode)
         if mode == "overwrite" {
             let backups = try fm.contentsOfDirectory(at: recovery!, includingPropertiesForKeys: nil).filter { Int($0.lastPathComponent) != nil }

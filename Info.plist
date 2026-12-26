@@ -60,9 +60,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>2.4.0</string>
+	<string>2.4.7</string>
 	<key>CFBundleVersion</key>
-	<string>14</string>
+	<string>21</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>
@@ -156,6 +156,9 @@
 					<string>xar</string>
 					<string>zipx</string>
 					<string>001</string>
+					<string>z01</string>
+					<string>z02</string>
+					<string>z03</string>
 					<string>tbz</string>
 					<string>tbz2</string>
 					<string>txz</string>

@@ -61,7 +61,9 @@ final class MacRARFinder: FIFinderSync {
             // Only hand off the extension's own request. The host performs I/O.
             let job = try FinderRequest(action: action, paths: urls.map { $0.path }).write()
             let cfg = NSWorkspace.OpenConfiguration()
-            cfg.createsNewApplicationInstance = true
+            // Use the existing document session when available. The app
+            // serializes Finder jobs and consumes each request exactly once.
+            cfg.createsNewApplicationInstance = false
             NSWorkspace.shared.open([FinderRequest.link(for: job)], withApplicationAt: host, configuration: cfg) { [log] _, error in
                 if let error {
                     try? FileManager.default.removeItem(at: job)

@@ -24,6 +24,9 @@ func runConsolidatedRegressions(root: URL) throws {
     check(!waitBool { done in Ops.extract(info: duplicateInfo, names: nil, dest: duplicateDest.path, password: nil, host: nil, quiet: true) { ok, _ in done(ok) } }, "Duplicate archive extraction cannot silently collapse files")
     check(!fm.fileExists(atPath: duplicateDest.path), "Ambiguous extraction leaves destination untouched")
     check(!waitBool { done in Ops.listAsync(archive: duplicateRAR.path, password: nil) { info, _ in done(info != nil) } }, "Async opening rejects duplicate archive paths")
+    let unsafeOutput = folder.appendingPathComponent("unsafe-finder-output")
+    check(!waitBool { done in Ops.extractForCommand(duplicateRAR.path, dest: unsafeOutput.path, completion: done) }
+          && !fm.fileExists(atPath: unsafeOutput.path), "Finder blocks duplicate entries before writing the destination")
     for pair in [["a.txt", "./a.txt"], ["A.txt", "a.txt"], ["café.txt", "cafe\u{301}.txt"], ["a", "a/child"]] {
         check(rejects { try ArchiveSafety.validateEntries(pair.map { ArchiveEntry(name: $0, isDirectory: false) }) }, "Canonical or file-directory alias refused: " + pair.joined(separator: ", "))
     }
@@ -36,6 +39,13 @@ func runConsolidatedRegressions(root: URL) throws {
     let inside = input.appendingPathComponent("self.zip")
     check(!waitBool { done in Ops.compress(items: [input.path], options: CompressOptions(archivePath: inside.path), host: nil) { ok, _ in done(ok) } }, "Output inside its own input is refused")
     check(!fm.fileExists(atPath: inside.path), "Self-inclusion creates no output")
+    let physicalInput = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("MacRAR-source-" + UUID().uuidString)
+    try fm.createDirectory(at: physicalInput, withIntermediateDirectories: false)
+    defer { try? fm.removeItem(at: physicalInput) }
+    try write("original", physicalInput.appendingPathComponent("source.txt"))
+    let physicalOutput = physicalInput.appendingPathComponent("nested.zip")
+    check(!waitBool { done in Ops.compress(items: [physicalInput.path], options: CompressOptions(archivePath: physicalOutput.path), host: nil) { ok, _ in done(ok) } }, "A new output under /private/tmp cannot include its source directory")
+    check(!fm.fileExists(atPath: physicalOutput.path), "System path aliases do not allow self-inclusion")
 
     let noise = input.appendingPathComponent("noise.bin")
     var bytes = Data(count: 128 * 1024)
@@ -65,6 +75,11 @@ func runConsolidatedRegressions(root: URL) throws {
         check(splitInfo.storedSize == diskSize && diskSize > 10 * 1024, "Archive summary counts every split volume: " + format.title)
         check(waitBool { done in Ops.extract(info: splitInfo, names: nil, dest: dest.path, password: nil, host: nil, quiet: true) { ok, _ in done(ok) } }, "Split archive opens and extracts: " + format.title)
         check(try Data(contentsOf: dest.appendingPathComponent(noise.lastPathComponent)) == bytes, "Split output content matches source: " + format.title)
+        let finderDest = folder.appendingPathComponent("finder-out-" + format.ext)
+        check(waitBool { done in Ops.extractForCommand(actual, dest: finderDest.path, completion: done) },
+              "Finder verifies a split listing at extraction preflight: " + format.title)
+        check(try Data(contentsOf: finderDest.appendingPathComponent(noise.lastPathComponent)) == bytes,
+              "Finder extracts all split bytes: " + format.title)
         let family = try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).filter { $0.lastPathComponent.hasPrefix("fresh.") && !$0.hasDirectoryPath }.sorted { $0.lastPathComponent < $1.lastPathComponent }
         let later = family.last!, before = try FileRevision.read(later), original = try Data(contentsOf: later)
         var changed = original; changed[changed.count - 1] ^= 1
@@ -184,7 +199,8 @@ func runConsolidatedRegressions(root: URL) throws {
     check(waitBool { done in Ops.compress(items: [noise.path], options: CompressOptions(archivePath: sfx.path, format: .rar5, volumeSize: "10k", sfx: true), host: nil) { ok, path in actualSFX = path; done(ok) } }, "Split SFX creation completes")
     check(fm.fileExists(atPath: actualSFX) && actualSFX.hasSuffix(".sfx"), "Split SFX reports its real first executable volume")
     let sfxParts = try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).filter { $0.lastPathComponent.hasPrefix("split-sfx.part") }
-    check(sfxParts.count > 10 && sfxParts.allSatisfy { Formats.firstVolume($0.path) == actualSFX }, "Later split SFX volumes resolve to the first SFX")
+    let firstSFX = URL(fileURLWithPath: actualSFX).resolvingSymlinksInPath()
+    check(sfxParts.count > 10 && sfxParts.allSatisfy { URL(fileURLWithPath: Formats.firstVolume($0.path)).resolvingSymlinksInPath() == firstSFX }, "Later split SFX volumes resolve to the first SFX")
     check(AppDelegate.dedupeVolumes(sfxParts.map { $0.path }).count == 1, "Split SFX appears only once in a batch")
     let sfxInfo = read(URL(fileURLWithPath: actualSFX)), sfxDest = folder.appendingPathComponent("sfx-output")
     check(waitBool { done in Ops.extract(info: sfxInfo, names: nil, dest: sfxDest.path, password: nil, host: nil, quiet: true) { ok, _ in done(ok) } }, "Split SFX extracts without executing its module")

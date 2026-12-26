@@ -17,25 +17,29 @@ final class Node: NSObject {
         self.name = name; self.path = path; self.isDir = isDir
     }
 
-    lazy var totalSize: Int64 = {
-        if !isDir { return entry?.size ?? 0 }
-        return children.reduce(0) { $0 + $1.totalSize }
-    }()
-    lazy var totalPacked: Int64 = {
-        if !isDir { return entry?.packedSize ?? 0 }
-        return children.reduce(0) { $0 + $1.totalPacked }
-    }()
-    lazy var containsEncrypted: Bool = {
-        if !isDir { return entry?.encrypted ?? false }
-        return children.contains { $0.containsEncrypted }
-    }()
+    // Finalize once before handing the tree to AppKit. Background searches
+    // only read these values and never touch a mutable children array.
+    private(set) var totalSize: Int64 = 0
+    private(set) var totalPacked: Int64 = 0
+    private(set) var containsEncrypted = false
 
-    func sortRecursively() {
+    private func prepareTree() {
+        containsEncrypted = entry?.encrypted ?? false
+        guard isDir else {
+            totalSize = entry?.size ?? 0
+            totalPacked = entry?.packedSize ?? 0
+            return
+        }
         children.sort { a, b in
             if a.isDir != b.isDir { return a.isDir }
             return a.name.localizedStandardCompare(b.name) == .orderedAscending
         }
-        children.forEach { $0.sortRecursively() }
+        for child in children {
+            child.prepareTree()
+            totalSize += child.totalSize
+            totalPacked += child.totalPacked
+            containsEncrypted = containsEncrypted || child.containsEncrypted
+        }
     }
 
     static func buildTree(_ entries: [ArchiveEntry]) -> Node {
@@ -61,10 +65,9 @@ final class Node: NSObject {
                 n.entry = e
                 n.parent = parent
                 parent.children.append(n)
-                map[clean] = n
             }
         }
-        root.sortRecursively()
+        root.prepareTree()
         return root
     }
 
@@ -73,6 +76,19 @@ final class Node: NSObject {
             out.append(c)
             c.flatten(into: &out)
         }
+    }
+
+    static func matches(_ rows: [Node], query: ArchiveQuery, category: FileCategory, token: TaskCancellation? = nil) -> [Node]? {
+        var results = [Node]()
+        for (index, node) in rows.enumerated() {
+            if index.isMultiple(of: 256), token?.cancelled == true { return nil }
+            if category != .all, node.entry.map(category.matches) != true { continue }
+            if query.matches(path: node.path, size: node.totalSize, modified: node.entry?.mtime ?? "",
+                             directory: node.isDir, encrypted: node.containsEncrypted) {
+                results.append(node)
+            }
+        }
+        return results
     }
 
     /// Parent links preserve exact path boundaries without comparing every
@@ -99,6 +115,7 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
     private var password: String?
     private var root = Node(name: "", path: "", isDir: true)
     private var filtered: [Node]? = nil
+    private var expandedBeforeSearch: [Node] = []
     private var filterText = ""
 
     private let outline = ArchiveOutlineView()
@@ -111,6 +128,7 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
     private var generation = 0
     private var loadCancellation: TaskCancellation?
     private var searchWork: DispatchWorkItem?
+    private var searchCancellation: TaskCancellation?
     private var mapWindow: NSWindowController?
     private var mapCancellation: TaskCancellation?
     private struct EditedFile { let root: String; let path: String; var baseline: ContentRevision; var archiveRevision: ArchiveRevision }
@@ -125,7 +143,7 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
     private var previewCandidates: [Node]?
     private let scroll = NSScrollView()
     private let statusLabel = NSTextField(labelWithString: "")
-    private let emptyLabel = NSTextField(wrappingLabelWithString: L("Bir arşiv açmak için ⌘O kullanın\nveya bir arşiv dosyasını (RAR, ZIP, 7z…) bu pencereye sürükleyin."))
+    private var placeholder: NSView!
     private let promiseQueue: OperationQueue = {
         let q = OperationQueue(); q.maxConcurrentOperationCount = 1; q.qualityOfService = .utility; return q
     }()
@@ -180,6 +198,8 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
         model.extractAll = { [weak self] in self?.extractTo(nil) }
         model.extractMatches = { [weak self] in self?.extractMatchingFiles(nil) }
         model.clearFilter = { [weak self] in self?.clearSearch(nil) }
+        model.cancelLoading = { [weak self] in self?.cancelLoading(nil) }
+        model.addFiles = { [weak self] in self?.addFiles(nil) }
         model.openPath = { [weak self] path in AppDelegate.shared.openArchive(path, reuse: self) }
         model.dropped = { paths in AppDelegate.shared.handleOpen(paths) }
         model.filter = { [weak self] category in
@@ -234,6 +254,10 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
         inspector = details
         inspector.isHidden = true
         let welcomeView = NSHostingView(rootView: WelcomeView(model: model))
+        let placeholderView = NSHostingView(rootView: ArchivePlaceholder(model: model))
+        placeholderView.sizingOptions = []
+        placeholder = placeholderView
+        placeholder.isHidden = true
         welcomeView.sizingOptions = []
         welcome = welcomeView
         header.sizingOptions = []; actions.sizingOptions = []
@@ -241,7 +265,7 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
         let statusBar = NSView()
         archiveViews = [header, scroll, actions, statusBar]
         for v in [center, inspector!] { v.translatesAutoresizingMaskIntoConstraints = false; content.addSubview(v) }
-        for v in [header, scroll, actions, statusBar, welcome!] { v.translatesAutoresizingMaskIntoConstraints = false; center.addSubview(v) }
+        for v in [header, scroll, actions, statusBar, placeholder!, welcome!] { v.translatesAutoresizingMaskIntoConstraints = false; center.addSubview(v) }
         statusLabel.translatesAutoresizingMaskIntoConstraints = false; statusBar.addSubview(statusLabel)
         inspectorWidth = inspector.widthAnchor.constraint(equalToConstant: 0)
         NSLayoutConstraint.activate([
@@ -249,6 +273,10 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
             inspector.trailingAnchor.constraint(equalTo: content.trailingAnchor), inspector.topAnchor.constraint(equalTo: content.topAnchor), inspector.bottomAnchor.constraint(equalTo: content.bottomAnchor), inspectorWidth,
             header.topAnchor.constraint(equalTo: center.topAnchor), header.leadingAnchor.constraint(equalTo: center.leadingAnchor), header.trailingAnchor.constraint(equalTo: center.trailingAnchor), header.heightAnchor.constraint(equalToConstant: 60),
             scroll.topAnchor.constraint(equalTo: header.bottomAnchor), scroll.leadingAnchor.constraint(equalTo: center.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: center.trailingAnchor), scroll.bottomAnchor.constraint(equalTo: actions.topAnchor),
+            placeholder.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
+            placeholder.centerYAnchor.constraint(equalTo: scroll.centerYAnchor, constant: 10),
+            placeholder.widthAnchor.constraint(equalTo: scroll.widthAnchor, constant: -48),
+            placeholder.heightAnchor.constraint(equalTo: scroll.heightAnchor, constant: -34),
             actions.leadingAnchor.constraint(equalTo: center.leadingAnchor), actions.trailingAnchor.constraint(equalTo: center.trailingAnchor), actions.bottomAnchor.constraint(equalTo: statusBar.topAnchor), actions.heightAnchor.constraint(equalToConstant: 70),
             statusBar.leadingAnchor.constraint(equalTo: center.leadingAnchor), statusBar.trailingAnchor.constraint(equalTo: center.trailingAnchor), statusBar.bottomAnchor.constraint(equalTo: center.bottomAnchor), statusBar.heightAnchor.constraint(equalToConstant: 24),
             statusLabel.leadingAnchor.constraint(equalTo: statusBar.leadingAnchor, constant: 18), statusLabel.trailingAnchor.constraint(equalTo: statusBar.trailingAnchor, constant: -18), statusLabel.centerYAnchor.constraint(equalTo: statusBar.centerYAnchor),
@@ -342,49 +370,78 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
         navigationPreview?.close(); navigationPreview = nil
         previewCache.values.forEach { try? FileManager.default.removeItem(atPath: $0.folder) }; previewCache.removeAll()
         loadCancellation?.cancel()
+        cancelPendingSearch()
         generation += 1
         let loadGeneration = generation
         model.loading = true; model.loadName = (path as NSString).lastPathComponent
         updateStatus()
         loadCancellation = Ops.listAsync(archive: path, password: password) { [weak self] loaded, password in
             guard let self, self.generation == loadGeneration else { return }
-            self.model.loading = false
             guard let loaded else {
-                if self.info == nil { self.archivePath = nil }
-                self.updateStatus(); return
+                self.loadingStopped(); return
             }
-            self.password = password
-            self.info = loaded
-            self.model.update(loaded)
-            self.root = Node.buildTree(loaded.entries)
-            self.allNodes = []; self.root.flatten(into: &self.allNodes)
-            self.orderedSearchNodes = nil; self.treeSortKey = nil
-            self.applyFilter()
-            self.window?.title = (path as NSString).lastPathComponent + " — MacRAR Plus"
-            self.window?.subtitle = (path as NSString).deletingLastPathComponent.replacingOccurrences(of: NSHomeDirectory(), with: "~")
-            self.window?.representedURL = URL(fileURLWithPath: path)
-            if self.root.children.count == 1, let only = self.root.children.first, only.isDir { self.outline.expandItem(only) }
-            if ProcessInfo.processInfo.environment["MACRAR_DEBUG_EXPAND"] != nil { self.outline.expandItem(nil, expandChildren: true) }
-            if let size = ProcessInfo.processInfo.environment["MACRAR_DEBUG_WINDOW"] {
-                let parts = size.split(separator: "x").compactMap { Double($0) }
-                if parts.count == 2 { self.window?.setContentSize(NSSize(width: parts[0], height: parts[1])) }
+            let token = TaskCancellation()
+            self.loadCancellation = token
+            let task = TaskCenter.shared.begin { token.cancel() }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let tree = Node.buildTree(loaded.entries)
+                var nodes = [Node]()
+                if !token.cancelled {
+                    nodes.reserveCapacity(loaded.entries.count)
+                    tree.flatten(into: &nodes)
+                }
+                let rows = nodes
+                DispatchQueue.main.async { [weak self] in
+                    TaskCenter.shared.finish(task)
+                    guard let self, self.generation == loadGeneration else { return }
+                    guard !token.cancelled else { self.loadingStopped(); return }
+                    self.display(loaded, password: password, tree: tree, rows: rows)
+                }
             }
-            if let filter = ProcessInfo.processInfo.environment["MACRAR_DEBUG_FILTER"] {
-                self.useQuery(filter)
-            }
-            if ProcessInfo.processInfo.environment["MACRAR_DEBUG_SELECT"] != nil { self.outline.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false) }
-            self.updateStatus(); self.updateInspector()
-            self.window?.makeFirstResponder(self.outline)
-            // AppKit can retain the initial column widths from before the
-            // optional columns were hidden when restoring a narrow window.
-            self.window?.contentView?.layoutSubtreeIfNeeded()
-            if self.outline.bounds.width > self.scroll.contentSize.width {
-                self.outline.sizeToFit()
-            }
-            NSDocumentController.shared.noteNewRecentDocumentURL(URL(fileURLWithPath: path))
-            ArchiveLibrary.shared.opened(path)
-            if let dest = ProcessInfo.processInfo.environment["MACRAR_DEBUG_DRAG"] { self.simulateDrag(to: dest) }
         }
+    }
+
+    private func loadingStopped() {
+        model.loading = false
+        archivePath = info?.path
+        if model.searchPending { applyFilter() } else { updateStatus() }
+    }
+
+    private func display(_ loaded: ArchiveInfo, password: String?, tree: Node, rows: [Node]) {
+        let path = loaded.path
+        model.loading = false
+        self.password = password
+        info = loaded
+        model.update(loaded)
+        root = tree
+        allNodes = rows
+        expandedBeforeSearch.removeAll()
+        orderedSearchNodes = nil; treeSortKey = nil
+        applyFilter(allowBackground: false)
+        window?.title = (path as NSString).lastPathComponent + " — MacRAR Plus"
+        window?.subtitle = (path as NSString).deletingLastPathComponent.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+        window?.representedURL = URL(fileURLWithPath: path)
+        if root.children.count == 1, let only = root.children.first, only.isDir { outline.expandItem(only) }
+        if ProcessInfo.processInfo.environment["MACRAR_DEBUG_EXPAND"] != nil { outline.expandItem(nil, expandChildren: true) }
+        if let size = ProcessInfo.processInfo.environment["MACRAR_DEBUG_WINDOW"] {
+            let parts = size.split(separator: "x").compactMap { Double($0) }
+            if parts.count == 2 { window?.setContentSize(NSSize(width: parts[0], height: parts[1])) }
+        }
+        if let filter = ProcessInfo.processInfo.environment["MACRAR_DEBUG_FILTER"] {
+            useQuery(filter)
+        }
+        if ProcessInfo.processInfo.environment["MACRAR_DEBUG_SELECT"] != nil { outline.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false) }
+        updateStatus(); updateInspector()
+        window?.makeFirstResponder(outline)
+        // AppKit can retain the initial column widths from before the
+        // optional columns were hidden when restoring a narrow window.
+        window?.contentView?.layoutSubtreeIfNeeded()
+        if outline.bounds.width > scroll.contentSize.width {
+            outline.sizeToFit()
+        }
+        NSDocumentController.shared.noteNewRecentDocumentURL(URL(fileURLWithPath: path))
+        ArchiveLibrary.shared.opened(path)
+        if let dest = ProcessInfo.processInfo.environment["MACRAR_DEBUG_DRAG"] { simulateDrag(to: dest) }
     }
 
     /// Hata ayıklama: ilk üst düzey öğeleri Finder'a sürüklenmiş gibi hedefe yazar
@@ -407,25 +464,68 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
         }
     }
 
-    private func applyFilter() {
+    private func cancelPendingSearch() {
         searchWork?.cancel(); searchWork = nil
+        searchCancellation?.cancel(); searchCancellation = nil
+    }
+
+    private func rememberExpandedFolders(in parent: Node) {
+        // Every tree sort puts folders first. Skip file rows and collapsed branches.
+        for node in parent.children {
+            guard node.isDir else { break }
+            if outline.isItemExpanded(node) {
+                expandedBeforeSearch.append(node)
+                rememberExpandedFolders(in: node)
+            }
+        }
+    }
+
+    private func applyFilter(allowBackground: Bool = true) {
+        cancelPendingSearch()
         // A selected row number can refer to a different file after filtering.
         outline.deselectAll(nil)
         previewCandidates = nil
         if filterText.isEmpty && model.category == .all { filtered = nil; sortNodes() }
         else {
+            if filtered == nil {
+                expandedBeforeSearch.removeAll(keepingCapacity: true)
+                rememberExpandedFolders(in: root)
+            }
             let query = ArchiveQuery(filterText)
             if orderedSearchNodes == nil {
                 if let sort = outline.sortDescriptors.first {
                     orderedSearchNodes = allNodes.sorted { compareNodes($0, $1, sort: sort) }
                 } else { orderedSearchNodes = allNodes }
             }
-            filtered = orderedSearchNodes!.filter { node in
-                (model.category == .all || node.entry.map { model.category.matches($0) } == true) &&
-                query.matches(path: node.path, size: node.totalSize, modified: node.entry?.mtime ?? "", directory: node.isDir, encrypted: node.containsEncrypted)
+            let nodes = orderedSearchNodes ?? allNodes
+            let category = model.category
+            if allowBackground, nodes.count >= 2_000 {
+                model.searchPending = true
+                updateStatus()
+                let token = TaskCancellation()
+                searchCancellation = token
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    guard let results = Node.matches(nodes, query: query, category: category, token: token) else { return }
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.searchCancellation === token, !token.cancelled else { return }
+                        self.searchCancellation = nil
+                        self.filtered = results
+                        self.displayResults()
+                    }
+                }
+                return
             }
+            filtered = Node.matches(nodes, query: query, category: category) ?? []
         }
+        displayResults()
+    }
+
+    private func displayResults() {
         outline.reloadData()
+        if filtered == nil {
+            for folder in expandedBeforeSearch { outline.expandItem(folder) }
+            expandedBeforeSearch.removeAll()
+        }
         model.matches = filtered.map(MatchingFiles.init)
         model.searchPending = false
         updateStatus(); updateInspector()
@@ -479,21 +579,27 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
     private func updateStatus() {
         welcome?.isHidden = info != nil
         archiveViews.forEach { $0.isHidden = info == nil }
+        outline.isEnabled = !model.loading && !model.searchPending
+        placeholder.isHidden = info == nil || model.loading || model.searchPending ||
+            !(filtered?.isEmpty ?? allNodes.isEmpty)
         if model.loading { statusLabel.stringValue = P("Arşiv okunuyor…", "Reading archive…"); return }
         guard info != nil else { statusLabel.stringValue = ""; return }
+        if model.searchPending { statusLabel.stringValue = P("Aranıyor…", "Searching…"); return }
         if let filtered {
             if filtered.isEmpty {
-                statusLabel.stringValue = P("Eşleşme yok. Aramayı veya dosya filtresini değiştir.", "No matches. Change the search or file filter.")
+                statusLabel.stringValue = P("Arama rehberi için Araçlar menüsünü aç.", "Open the Tools menu for the search guide.")
             } else if !outline.selectedRowIndexes.isEmpty {
                 let hasFolder = outline.selectedRowIndexes.contains { filtered.indices.contains($0) && filtered[$0].isDir }
                 statusLabel.stringValue = hasFolder
                     ? P("Seçilen klasörlerin tüm içeriği çıkartılır.", "Selected folders include all their contents.")
                     : P("Yalnızca seçtiğin dosyalar çıkartılır.", "Only the selected files will be extracted.")
             } else if model.matches?.paths.isEmpty == true {
-                statusLabel.stringValue = P("Yalnızca klasörler eşleşti. İçeriğini çıkartmak için bir klasör seç.", "Only folders matched. Select a folder to extract its contents.")
+                statusLabel.stringValue = P("Klasörü görüntülemek için çift tıkla, çıkartmak için seç.", "Double-click to view a folder or select one to extract it.")
             } else {
                 statusLabel.stringValue = P("Klasör yapısı korunur. Tüm arşivi çıkartmak için ⇧⌘E.", "Folder structure is preserved. Press ⇧⌘E to extract the entire archive.")
             }
+        } else if allNodes.isEmpty {
+            statusLabel.stringValue = ""
         } else {
             statusLabel.stringValue = P("Çift tıklayarak aç · Boşluk ile önizle", "Double-click to open · Space to preview")
         }
@@ -644,14 +750,32 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
     }
 
     @objc func openSelected(_ sender: Any?) {
-        for n in selectedNodes() { openNode(n) }
+        guard outline.isEnabled else { return }
+        let nodes = selectedNodes()
+        if nodes.count == 1, let folder = nodes.first, folder.isDir {
+            openFolder(folder)
+        } else {
+            for n in nodes { openNode(n) }
+        }
+    }
+
+    private func openFolder(_ node: Node) {
+        if filtered != nil {
+            // Filter results are a flat list with no expandable rows.
+            locateEntry(node.path)
+            outline.expandItem(node)
+        } else if outline.isItemExpanded(node) {
+            outline.collapseItem(node)
+        } else {
+            outline.expandItem(node)
+        }
     }
 
     @objc private func doubleClicked() {
         let row = outline.clickedRow
-        guard row >= 0, let n = outline.item(atRow: row) as? Node else { return }
+        guard outline.isEnabled, row >= 0, let n = outline.item(atRow: row) as? Node else { return }
         if n.isDir {
-            if outline.isItemExpanded(n) { outline.collapseItem(n) } else { outline.expandItem(n) }
+            openFolder(n)
         } else {
             openNode(n)
         }
@@ -856,7 +980,7 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
     private func exportInventory(_ format: ArchiveInventory.Format) {
         guard !model.loading, let info, let window, window.attachedSheet == nil else { return }
         // Flush the debounce so export scope and selection agree with the visible rows.
-        if searchWork != nil { searchWork?.cancel(); searchWork = nil; applyFilter() }
+        if model.searchPending { applyFilter(allowBackground: false) }
         let selected = selectedPaths(), matchingPaths = filtered.map { Set($0.map(\.path)) }
         let panel = NSSavePanel()
         panel.allowedContentTypes = format == .csv ? [.commaSeparatedText] : [.json]
@@ -880,8 +1004,9 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     @objc func searchChanged(_ sender: NSSearchField) {
         filterText = sender.stringValue.trimmingCharacters(in: .whitespaces)
+        cancelPendingSearch()
         model.searchPending = true
-        searchWork?.cancel()
+        updateStatus()
         let work = DispatchWorkItem { [weak self] in
             self?.searchWork = nil
             self?.applyFilter()
@@ -903,6 +1028,14 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
         guard let action else { return false }
         if model.loading { return action == #selector(openArchive) || action == #selector(newArchive) || action == #selector(cancelLoading) || action == #selector(focusSearch) }
         if window?.attachedSheet != nil { return false }
+        if model.searchPending {
+            switch action {
+            case #selector(deleteSelected), #selector(renameSelected), #selector(extractSelectedHere), #selector(extractSelectedTo),
+                 #selector(openSelected), #selector(copyNames), #selector(copyPaths), #selector(previewSelected), #selector(compressSelected):
+                return false
+            default: break
+            }
+        }
         switch action {
         case #selector(extractMatchingFiles):
             return info != nil && !model.searchPending && model.matches?.paths.isEmpty == false
@@ -931,7 +1064,7 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     func windowWillClose(_ notification: Notification) {
         mapCancellation?.cancel(); mapWindow?.close(); mapWindow = nil
-        generation += 1; loadCancellation?.cancel(); searchWork?.cancel()
+        generation += 1; loadCancellation?.cancel(); cancelPendingSearch()
         navigationPreview?.close()
         previewCache.values.forEach { try? FileManager.default.removeItem(atPath: $0.folder) }
         previewWindows.forEach { $0.close() }
@@ -1110,7 +1243,7 @@ extension ArchiveWindowController: NSOutlineViewDataSource, NSOutlineViewDelegat
         let selected = selectedNodes()
         if let sort = outlineView.sortDescriptors.first { UserDefaults.standard.set(sort.key, forKey: "plus.sort.key"); UserDefaults.standard.set(sort.ascending, forKey: "plus.sort.ascending") }
         orderedSearchNodes = nil
-        applyFilter()
+        applyFilter(allowBackground: false)
         outlineView.selectRowIndexes(IndexSet(selected.map { outlineView.row(forItem: $0) }.filter { $0 >= 0 }), byExtendingSelection: false)
     }
 

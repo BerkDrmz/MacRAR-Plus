@@ -40,7 +40,7 @@ final class TaskCenter {
         let panel = ProgressPanel(title: title)
         let id = begin { token.cancel() }
         panel.onCancel = { token.cancel() }; panel.show(on: host)
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let result = Result { try token.check(); return try body(token) }
             DispatchQueue.main.async {
                 var delivered = result

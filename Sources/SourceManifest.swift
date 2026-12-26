@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 
 /// A manifest is only collected for the explicitly destructive source-to-Trash option.
 struct SourceManifest {
@@ -31,7 +30,7 @@ struct SourceManifest {
             guard values.isRegularFile == true else { throw ArchiveSafetyError(message: P("Özel kaynak dosyaları otomatik silinemez.", "Special source files cannot be deleted automatically.")) }
             guard expected[name] == nil else { throw ArchiveSafetyError(message: P("Kaynaklarda aynı arşiv yolu var: ", "Sources have the same archive path: ") + name) }
             let revision = try FileRevision.read(url)
-            let digest = try Self.digest(url, cancelled: cancelled)
+            let digest = try ContentRevision.contentDigest(url, cancelled: cancelled)
             guard try FileRevision.read(url) == revision else { throw changedError() }
             let file = File(size: Int64(values.fileSize ?? 0), modified: revision.modified, inode: revision.inode, digest: digest)
             files[ArchiveSafety.normalizedSystemPath(url.path)] = file; expected[name] = file.size
@@ -75,18 +74,6 @@ struct SourceManifest {
         ArchiveSafetyError(message: P("Kaynak içeriği değişti; kaynaklar korunuyor.", "Source content changed; source files are preserved."))
     }
 
-    private static func digest(_ url: URL, cancelled: () -> Bool) throws -> Data {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var hash = SHA256()
-        while true {
-            if cancelled() { throw CocoaError(.userCancelled) }
-            guard let chunk = try handle.read(upToCount: 1024 * 1024), !chunk.isEmpty else { break }
-            hash.update(data: chunk)
-        }
-        return Data(hash.finalize())
-    }
-
     /// Check actual archived bytes, including formats without stored checksums.
     func verifyArchiveContents(_ archive: ArchiveInfo, password: String?, cancellation: TaskCancellation? = nil, cancelled: () -> Bool = { false }) throws {
         guard let revision = archive.revision, try ArchiveRevision.read(URL(fileURLWithPath: archive.path), cancelled: cancelled) == revision else { throw Self.changedError() }
@@ -101,7 +88,7 @@ struct SourceManifest {
         guard result.ok else { throw ArchiveSafetyError(message: result.errorSummary) }
         try ArchiveSafety.validateExtracted(folder, entries: archive.entries)
         for (name, expected) in archiveDigests {
-            guard try Self.digest(folder.appendingPathComponent(name), cancelled: cancelled) == expected else { throw Self.changedError() }
+            guard try ContentRevision.contentDigest(folder.appendingPathComponent(name), cancelled: cancelled) == expected else { throw Self.changedError() }
         }
         guard try ArchiveRevision.read(URL(fileURLWithPath: archive.path), cancelled: cancelled) == revision else { throw Self.changedError() }
     }

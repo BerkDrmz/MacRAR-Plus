@@ -5,6 +5,42 @@ struct ArchiveSafetyError: LocalizedError {
     var errorDescription: String? { message }
 }
 
+/// Keep the archive and every known volume out of overwrite plans, including
+/// other spellings of the same file on case-insensitive disks and hard links.
+struct ArchiveSourceFiles {
+    private struct Identity: Hashable {
+        let device: UInt64
+        let inode: UInt64
+        init?(_ attributes: [FileAttributeKey: Any]) {
+            guard let device = attributes[.systemNumber] as? NSNumber,
+                  let inode = attributes[.systemFileNumber] as? NSNumber else { return nil }
+            self.device = device.uint64Value
+            self.inode = inode.uint64Value
+        }
+    }
+    private var paths = Set<String>()
+    private var identities = Set<Identity>()
+
+    init(_ info: ArchiveInfo) {
+        let source = URL(fileURLWithPath: info.path)
+        var files = [source]
+        for part in info.revision?.parts ?? [] where !part.name.isEmpty {
+            files.append(source.deletingLastPathComponent().appendingPathComponent(part.name))
+        }
+        for url in files {
+            paths.insert(url.resolvingSymlinksInPath().standardizedFileURL.path)
+            if let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+               let id = Identity(attributes) { identities.insert(id) }
+        }
+    }
+
+    func contains(_ url: URL, attributes: [FileAttributeKey: Any]? = nil) -> Bool {
+        if let attrs = attributes ?? (try? FileManager.default.attributesOfItem(atPath: url.path)),
+           let id = Identity(attrs), identities.contains(id) { return true }
+        return paths.contains(url.resolvingSymlinksInPath().standardizedFileURL.path)
+    }
+}
+
 /// The engine writes only into a fresh staging folder. Links are deliberately refused.
 enum ArchiveSafety {
     static func relativePath(_ name: String) -> String {
@@ -18,7 +54,9 @@ enum ArchiveSafety {
         }
     }
     static func normalizedSystemPath(_ path: String) -> String {
-        for alias in ["/var", "/tmp", "/etc"] where path.hasPrefix("/private" + alias + "/") { return String(path.dropFirst("/private".count)) }
+        for alias in ["/var", "/tmp", "/etc"] where path == "/private" + alias || path.hasPrefix("/private" + alias + "/") {
+            return String(path.dropFirst("/private".count))
+        }
         return path
     }
     static func validateEntries(_ entries: [ArchiveEntry]) throws {
@@ -127,23 +165,31 @@ enum ArchiveSafety {
         return info.entries.filter { isSelected($0.name, in: selected) }
     }
 
-    static func validateSelection(_ info: ArchiveInfo, names: [String]?) throws {
-        guard let names else { return }
+    /// Swift matches canonically equivalent Unicode strings. The command-line
+    /// engines need the exact byte spelling from the listing, even for parents.
+    @discardableResult
+    static func validateSelection(_ info: ArchiveInfo, names: [String]?) throws -> [String]? {
+        guard let names else { return nil }
         var missing = Set(names)
+        var stored: [String: String] = [:]
+        func match(_ path: String) {
+            if missing.remove(path) != nil { stored[path] = path }
+        }
         for entry in info.entries {
-            missing.remove(entry.name)
+            match(entry.name)
             if missing.isEmpty { break }
             // Implicit folders can be selected even without their own record.
             var prefix = entry.name[...]
             while let slash = prefix.lastIndex(of: "/") {
                 prefix = prefix[..<slash]
-                missing.remove(String(prefix))
+                match(String(prefix))
             }
             if missing.isEmpty { break }
         }
         guard !names.isEmpty, missing.isEmpty else {
             throw ArchiveSafetyError(message: P("Seçilen yol arşivde bulunamadı. Listeyi yeniden yükleyin.", "The selected path was not found in the archive. Reload the listing."))
         }
+        return names.map { stored[$0] ?? $0 }
     }
 
     static func validateDestination(_ destination: String, entries: [ArchiveEntry], cancelled: () -> Bool = { false }) throws {
@@ -180,7 +226,13 @@ enum ArchiveSafety {
     private static func rejectSingleLink(_ url: URL) throws {
         let systemAliases = ["/var": "/private/var", "/tmp": "/private/tmp", "/etc": "/private/etc"]
         if let target = systemAliases[url.path], let actual = try? FileManager.default.destinationOfSymbolicLink(atPath: url.path), actual == target || actual == String(target.dropFirst()) { return }
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path), attrs[.type] as? FileAttributeType == .typeSymbolicLink {
+        let status: stat
+        do { status = try fileStatusWithoutFollowingLinks(url) }
+        catch let error as POSIXError where error.code == .ENOENT {
+            // A new destination may not exist yet. Its parents still need checking.
+            return
+        }
+        if status.st_mode & S_IFMT == S_IFLNK {
             throw ArchiveSafetyError(message: P("Hedefteki sembolik bağlantıya yazma engellendi: ", "Writing through a destination symlink was blocked: ") + url.path)
         }
     }
@@ -279,8 +331,9 @@ enum ArchiveSafety {
     }
 
     /// Merge regular files only after the complete engine operation and validation succeed.
-    static func commit(staging: URL, destination: URL, rename: Bool, skip: Bool = false, policies: [String: Collision] = [:], requireCollisionDecision: Bool = false, cancelled: () -> Bool = { false }) throws {
+    static func commit(staging: URL, destination: URL, rename: Bool, skip: Bool = false, policies: [String: Collision] = [:], requireCollisionDecision: Bool = false, protecting info: ArchiveInfo? = nil, cancelled: () -> Bool = { false }) throws {
         let fm = FileManager.default
+        let protectedFiles = info.map(ArchiveSourceFiles.init)
         try validateStaging(staging)
         // Reserve every incoming path before choosing any new name. Otherwise
         // item -> item 2 can be overwritten by the next incoming item 2.
@@ -324,6 +377,9 @@ enum ArchiveSafety {
                     try reserve(src, target)
                 }
                 let existed = fm.fileExists(atPath: target.path)
+                if existed, protectedFiles?.contains(target) == true {
+                    throw ArchiveSafetyError(message: P("Kaynak arşivin üzerine yazılamaz. Yeniden adlandırın veya başka bir klasör seçin.", "Cannot overwrite the source archive. Rename the file or choose another folder."))
+                }
                 guard !existed || (!isDir && !isDirectoryPath(target.path)) else { throw ArchiveSafetyError(message: P("Dosya ve klasör hedefleri çakışıyor: ", "File and folder destinations conflict: ") + target.path) }
                 plan.append((src, target, existed))
             }

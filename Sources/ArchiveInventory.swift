@@ -63,12 +63,7 @@ enum ArchiveInventory {
     static func write(_ data: Data, to destination: URL, protecting info: ArchiveInfo,
                       cancelled: () -> Bool = { false }) throws {
         try ArchiveSafety.rejectLinks(in: destination)
-        let source = URL(fileURLWithPath: info.path)
-        let parts = info.revision?.parts.map { part in
-            part.name.isEmpty ? source : source.deletingLastPathComponent().appendingPathComponent(part.name)
-        } ?? [source]
-        let path = destination.resolvingSymlinksInPath().standardizedFileURL.path
-        guard !parts.contains(where: { $0.resolvingSymlinksInPath().standardizedFileURL.path == path }) else {
+        guard !ArchiveSourceFiles(info).contains(destination) else {
             throw ArchiveSafetyError(message: P("Dosya listesi arşivin üzerine kaydedilemez.", "The file list cannot overwrite the archive."))
         }
         if cancelled() { throw CocoaError(.userCancelled) }

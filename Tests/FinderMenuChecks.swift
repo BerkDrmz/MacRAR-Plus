@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 func runFinderMenuChecks() throws {
     let zip = URL(fileURLWithPath: "/tmp/Doğa & ders.ZIP", isDirectory: false)
@@ -45,4 +45,41 @@ func runFinderMenuChecks() throws {
     if case .compress(let paths, let format) = Command(finder: .zip, files: [file.path]) {
         check(paths == [file.path] && format == .zip, "One-click ZIP overrides remembered compression format")
     } else { check(false, "ZIP mapped to wrong command") }
+
+    let fileA = folder.appendingPathComponent("Birinci.txt")
+    let fileB = folder.appendingPathComponent("İkinci.txt")
+    try Data("first".utf8).write(to: fileA)
+    try Data("second".utf8).write(to: fileB)
+    let cold = AppDelegate()
+    let firstJob = try FinderRequest(action: .zip, paths: [fileA.path]).write(to: folder)
+    cold.receiveFinderLink(FinderRequest.link(for: firstJob), in: folder)
+    check(cold.headless && !fm.fileExists(atPath: firstJob.path), "A cold Finder request runs in a dedicated command session")
+
+    let oldDelegate = AppDelegate.shared
+    let oldMenu = NSApp.mainMenu
+    let session = AppDelegate()
+    AppDelegate.shared = session
+    defer {
+        for controller in session.windows { controller.window?.close() }
+        NSApp.mainMenu = oldMenu
+        AppDelegate.shared = oldDelegate
+    }
+    session.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+    let originalWindow = session.windows.first
+    let lateA = try FinderRequest(action: .zip, paths: [fileA.path]).write(to: folder)
+    let lateB = try FinderRequest(action: .zip, paths: [fileB.path]).write(to: folder)
+    for job in [lateA, lateA, lateB] {
+        session.receiveFinderLink(FinderRequest.link(for: job), in: folder)
+    }
+    check(!session.headless && !fm.fileExists(atPath: lateA.path) && !fm.fileExists(atPath: lateB.path),
+          "A running document session consumes late Finder requests without switching to command mode")
+    let outputs = [fileA, fileB].map { $0.deletingPathExtension().appendingPathExtension("zip") }
+    let deadline = Date().addingTimeInterval(20)
+    while Date() < deadline && (TaskCenter.shared.hasActiveTasks || outputs.contains(where: { !fm.fileExists(atPath: $0.path) })) {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    check(outputs.allSatisfy { fm.fileExists(atPath: $0.path) }, "Both queued Finder ZIP requests complete")
+    let archives = try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).filter { $0.pathExtension == "zip" }
+    check(archives.count == 2, "Duplicate delivery does not repeat a Finder command")
+    check(originalWindow != nil && session.windows.count == 1 && session.windows.first === originalWindow, "Late Finder commands preserve existing windows")
 }

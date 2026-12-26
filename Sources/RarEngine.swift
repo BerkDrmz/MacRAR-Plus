@@ -36,7 +36,7 @@ struct ArchiveInfo {
 
     var hasEncryptedFiles: Bool { headersEncrypted || entries.contains { $0.encrypted } }
     var isSolid: Bool { details.contains("solid") }
-    var fileCount: Int { entries.filter { !$0.isDirectory }.count }
+    var fileCount: Int { entries.lazy.filter { !$0.isDirectory }.count }
     var totalSize: Int64 { entries.reduce(0) { $0 + $1.size } }
     var totalPacked: Int64 { entries.reduce(0) { $0 + $1.packedSize } }
     var storedSize: Int64 {
@@ -74,11 +74,23 @@ struct RarResult {
         guard !ok, !cancelled else { return false }
         if code == 11 { return true }
         return output.components(separatedBy: "\n").contains { raw in
-            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            var line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            // 7-Zip erases its progress counter on the same line as stderr.
+            // Live jobs strip backspaces, while synchronous jobs retain them.
+            if line.first?.isNumber == true, line.contains("ERROR:"),
+               let prefix = line.range(of: #"^\d{1,3}%(?: +\d+)?[ \x08]+(?=ERROR:)"#, options: .regularExpression) {
+                line.removeSubrange(prefix)
+            }
             if line == "Enter password:" || line.hasPrefix("Enter password (") { return true }
+            // With -v, UnRAR can report a missing volume (6) after the
+            // header password failed, instead of returning password error 11.
+            if line.hasPrefix("Incorrect password for ") { return true }
             guard line.hasPrefix("ERROR:") else { return false }
-            return line.contains("Incorrect password") || line.contains("Wrong password")
-                || line.contains("Cannot open encrypted archive") || line.contains("Can not open encrypted archive")
+            let message = line.dropFirst("ERROR:".count).drop(while: { $0.isWhitespace })
+            return message.hasPrefix("Incorrect password") || message.hasPrefix("Wrong password")
+                || message.contains("Cannot open encrypted archive") || message.contains("Can not open encrypted archive")
+                || message.hasPrefix("Data Error in encrypted file. Wrong password")
+                || message.hasPrefix("CRC Failed in encrypted file. Wrong password")
         }
     }
     var notArchive: Bool { !ok && (output.contains("is not RAR archive") || output.contains("Cannot open the file as archive")) }
@@ -110,6 +122,13 @@ enum Formats {
     static let openable = ArchiveNames.openable
     static func isArchive(_ path: String) -> Bool { ArchiveNames.isArchive(path) }
 
+    // 7zz -slt does not distinguish encrypted names from encrypted data
+    // after a password was supplied. Try listing without it first.
+    static func probeSevenZipHeaders(_ path: String, password: String?) -> Bool {
+        guard password?.isEmpty == false else { return false }
+        return path.range(of: #"\.7z(?:\.\d{3,})?$"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     static func firstVolume(_ path: String) -> String {
         let ns = path as NSString
         var first = path
@@ -120,6 +139,10 @@ enum Formats {
             first = ns.deletingPathExtension + ".001"
         } else if ns.pathExtension.range(of: #"^r\d\d$"#, options: [.regularExpression, .caseInsensitive]) != nil {
             first = ns.deletingPathExtension + ".rar"
+        } else if ns.pathExtension.range(of: #"^z\d{2,}$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            // A spanned ZIP stores its central directory in the final .zip file.
+            first = ns.deletingPathExtension + ".zip"
+            if !FileManager.default.fileExists(atPath: first) { first = ns.deletingPathExtension + ".ZIP" }
         }
         if FileManager.default.fileExists(atPath: first) { return first }
         if first != path, (first as NSString).pathExtension.lowercased() == "rar" {
@@ -185,7 +208,13 @@ enum RarRunner {
             if tool == .rar { budget.append("-md\(dictionary)m") }
             else if tool == .sevenZip {
                 let archive = args.firstIndex(of: "--").flatMap { args.indices.contains($0 + 1) ? args[$0 + 1] : nil }
-                if args.contains("-t7z") || (archive as NSString?)?.pathExtension.lowercased() == "7z" { budget.append("-m0=LZMA2:d=\(dictionary)m") }
+                // Explicit LZMA2 overrides Copy (-mx=0) and increases the
+                // dictionary at fast levels, which already fit the energy cap.
+                let switches = args.prefix { $0 != "--" }
+                let useDefault = switches.contains("-mx=0") || switches.contains("-mx=1") || switches.contains("-mx=3")
+                if !useDefault && (switches.contains("-t7z") || (archive as NSString?)?.pathExtension.lowercased() == "7z") {
+                    budget.append("-m0=LZMA2:d=\(dictionary)m")
+                }
             }
         }
         var arguments: [String] = tool == .sevenZip ? Array(args.prefix(1)) : [args[0], "-cfg-", "-@"]
@@ -215,7 +244,9 @@ enum RarRunner {
             p.executableURL = URL(fileURLWithPath: "/bin/sh")
             p.arguments = ["-c", script.joined(separator: "\n"), "MacRARPlus-engine"] + payload
         }
-        p.qualityOfService = EnergyPolicy.mode == .fast && !EnergyPolicy.constrained ? .userInitiated : .utility
+        // The user is waiting for the result. Keep energy limits on the engine's
+        // worker count and dictionary, without starving it behind unrelated work.
+        p.qualityOfService = EnergyPolicy.constrained ? .default : .userInitiated
         var env = ProcessInfo.processInfo.environment
         env["LANG"] = "en_US.UTF-8"
         env["LC_ALL"] = "en_US.UTF-8"
@@ -278,10 +309,13 @@ enum RarRunner {
         case error(RarResult)
     }
 
-    static func listStages(_ path: String, password: String?) -> [Stage] {
+    static func listStages(_ path: String, password: String?, volumeCount: Int = 1) -> [Stage] {
         switch Formats.kind(of: path) {
         case .rar:
-            return [(.unrar, ["lt", "-y"] + passwordArgs(password) + ["--", path])]
+            // UnRAR needs -v to include later volumes, but on a standalone
+            // empty RAR that flag makes it search for a nonexistent successor.
+            let flags = volumeCount > 1 ? ["lt", "-v", "-y"] : ["lt", "-y"]
+            return [(.unrar, flags + passwordArgs(password) + ["--", path])]
         case .other:
             if Formats.isTarCompressed(path) {
                 return [(.sevenZip, ["x", "-so"] + passwordArgs7z(password) + ["--", path]),
@@ -294,7 +328,12 @@ enum RarRunner {
     static func list(_ path: String, password: String?, cancellation: TaskCancellation? = nil) -> ListOutcome {
         let kind = Formats.kind(of: path)
         let before = try? ArchiveRevision.read(URL(fileURLWithPath: path), cancelled: { cancellation?.cancelled == true })
-        let r = runStages(listStages(path, password: password), cancellation: cancellation)
+        let probe = Formats.probeSevenZipHeaders(path, password: password)
+        var r = runStages(listStages(path, password: probe ? nil : password, volumeCount: before?.parts.count ?? 1), cancellation: cancellation)
+        let encryptedNames = probe && r.wrongPassword
+        if encryptedNames {
+            r = runStages(listStages(path, password: password), cancellation: cancellation)
+        }
         if r.cancelled { return .error(r) }
         if r.wrongPassword { return .wrongPassword }
         guard before != nil, before == (try? ArchiveRevision.read(URL(fileURLWithPath: path), cancelled: { cancellation?.cancelled == true })) else {
@@ -304,25 +343,31 @@ enum RarRunner {
         case .rar:
             guard r.output.contains("Details:") else { return .error(r) }
             if !r.ok { return .error(r) }
-            var info = parseRarListing(r.output, path: path); info.revision = before
+            var info: ArchiveInfo
+            do { info = try parseRarListing(r.output, path: path) }
+            catch { return .error(RarResult(code: 2, output: error.localizedDescription)) }
+            info.revision = before
             return .ok(info)
         case .other:
             if r.notArchive || !r.ok { return .error(r) }
             guard r.output.contains("----------") || r.output.contains("Type = ") else { return .error(r) }
             var info = parse7zListing(r.output, path: path); info.revision = before
+            info.headersEncrypted = encryptedNames
             return .ok(info)
         }
     }
 
     // MARK: unrar lt ayrıştırma
 
-    static func parseRarListing(_ out: String, path: String) -> ArchiveInfo {
+    static func parseRarListing(_ out: String, path: String) throws -> ArchiveInfo {
         var details = ""
         var entries: [ArchiveEntry] = []
         var block: [String: String] = [:]
+        var partial: ArchiveEntry?
+        let incomplete = ArchiveSafetyError(message: P("RAR parçaları eksik veya tutarsız. Tüm parçaları aynı klasöre koyun.", "RAR volumes are missing or inconsistent. Put all volumes in the same folder."))
 
-        func flush() {
-            defer { block = [:] }
+        func flush() throws {
+            defer { block.removeAll(keepingCapacity: true) }
             guard let name = block["Name"], let type = block["Type"], type != "Service" else { return }
             var e = ArchiveEntry(name: name, isDirectory: type == "Directory")
             e.size = Int64(block["Size"] ?? "") ?? 0
@@ -335,6 +380,23 @@ enum RarRunner {
             e.compression = block["Compression"] ?? ""
             e.linkTarget = block["Target"] ?? block["Link target"]
             if type.lowercased().contains("link") { e.linkTarget = e.linkTarget ?? "link" }
+            // UnRAR repeats the full unpacked size but reports packed bytes per
+            // volume. Join only explicitly marked, consecutive file fragments.
+            let continues = e.ratio == "<->" || e.ratio == "<--"
+            let more = e.ratio == "-->" || e.ratio == "<->"
+            guard continues == (partial != nil) else { throw incomplete }
+            if continues || more {
+                guard type == "File", e.linkTarget == nil, e.size >= 0, e.packedSize >= 0 else { throw incomplete }
+                if let previous = partial {
+                    let sum = previous.packedSize.addingReportingOverflow(e.packedSize)
+                    guard previous.name == e.name, previous.size == e.size, !sum.overflow,
+                          previous.encrypted == e.encrypted else { throw incomplete }
+                    e.packedSize = sum.partialValue
+                }
+                if more { partial = e; return }
+                partial = nil
+                e.ratio = e.size > 0 ? String(format: "%.0f%%", Double(e.packedSize) * 100 / Double(e.size)) : ""
+            }
             entries.append(e)
         }
 
@@ -348,15 +410,16 @@ enum RarRunner {
                 }
                 continue
             }
-            if line.isEmpty { flush(); continue }
+            if line.isEmpty { try flush(); continue }
             guard let idx = line.firstIndex(of: ":") else { continue }
             let key = String(line[..<idx]).trimmingCharacters(in: .whitespaces)
             let payload = String(line[line.index(after: idx)...])
             let value = key == "Name" ? (payload.hasPrefix(" ") ? String(payload.dropFirst()) : payload) : payload.trimmingCharacters(in: .whitespaces)
-            if key == "Name", block["Name"] != nil { flush() }
+            if key == "Name", block["Name"] != nil { try flush() }
             block[key] = value
         }
-        flush()
+        try flush()
+        guard partial == nil else { throw incomplete }
         var info = ArchiveInfo(path: path, kind: .rar, details: details, entries: entries)
         info.headersEncrypted = details.contains("encrypted headers")
         // Pure parser: operation boundaries attach a verified revision.
@@ -368,9 +431,12 @@ enum RarRunner {
     static func parse7zListing(_ out: String, path: String) -> ArchiveInfo {
         let lines = out.components(separatedBy: "\n")
         // Son "----------" satırından sonrası girdiler; öncesi arşiv başlık blokları
-        let sepIndex = lines.lastIndex { $0.trimmingCharacters(in: .whitespaces) == "----------" }
-        let headerLines = sepIndex.map { Array(lines[..<$0]) } ?? lines
-        let entryLines = sepIndex.map { Array(lines[($0 + 1)...]) } ?? []
+        let sepIndex = lines.lastIndex { line in
+            guard let start = line.first, start == "-" || start.isWhitespace else { return false }
+            return line.trimmingCharacters(in: .whitespacesAndNewlines) == "----------"
+        }
+        let headerLines = lines[..<(sepIndex ?? lines.endIndex)]
+        let entryLines = lines[(sepIndex.map { $0 + 1 } ?? lines.endIndex)...]
 
         // Başlık: son "Type =" değeri asıl arşiv türüdür (split/gzip gibi dış katmanlar önce gelir)
         var type = ""
@@ -394,7 +460,7 @@ enum RarRunner {
         var entries: [ArchiveEntry] = []
         var block: [String: String] = [:]
         func flush() {
-            defer { block = [:] }
+            defer { block.removeAll(keepingCapacity: true) }
             guard let name = block["Path"], !name.isEmpty else { return }
             let attrs = block["Attributes"] ?? ""
             let isDir = block["Folder"] == "+" || attrs.hasPrefix("D")
@@ -416,15 +482,19 @@ enum RarRunner {
         }
         for raw in entryLines {
             let line = raw.hasSuffix("\r") ? String(raw.dropLast()) : raw
-            if line.trimmingCharacters(in: .whitespaces).isEmpty { flush(); continue }
-            guard let r = line.range(of: " = ") else {
+            if line.isEmpty || line.allSatisfy(\.isWhitespace) { flush(); continue }
+            guard let r = line.range(of: " = ", options: .literal) else {
                 if line.hasSuffix(" =") { block[String(line.dropLast(2))] = "" }
                 continue
             }
             let key = String(line[..<r.lowerBound])
-            let value = String(line[r.upperBound...])
+            switch key {
+            case "Path", "Folder", "Attributes", "Size", "Packed Size", "Modified",
+                 "CRC", "Encrypted", "Method", "Symbolic Link", "Hard Link", "Mode": break
+            default: continue
+            }
             if key == "Path", block["Path"] != nil { flush() }
-            block[key] = value
+            block[key] = String(line[r.upperBound...])
         }
         flush()
 
@@ -465,7 +535,7 @@ final class RarJob {
 
     private var processes: [Process] = []
     private var monitoredTool: RarTool = .unrar
-    private let queue = DispatchQueue(label: "macrar.job", qos: .utility)
+    private let queue = DispatchQueue(label: "macrar.job", qos: .userInitiated)
     private var buffer = Data()
     private var output = ""
     var capturesListing = false
@@ -549,25 +619,46 @@ final class RarJob {
         processes.forEach { if $0.isRunning { $0.terminate() } }
     }
 
+    /// 7zz rewrites the progress counter with backspaces instead of newlines.
+    /// Delimit each update before buffering so a long file cannot pin the first
+    /// percentage or hide a diagnostic behind the previous progress counters.
+    static func sevenZipProgressLines(_ data: Data) -> Data {
+        guard data.contains(8) else { return data }
+        var result = Data(capacity: data.count)
+        for byte in data {
+            if byte == 8 {
+                if result.last != 10 { result.append(10) }
+            } else {
+                result.append(byte)
+            }
+        }
+        return result
+    }
+
     private func consume(_ data: Data) {
-        buffer.append(data)
+        buffer.append(!capturesListing && monitoredTool == .sevenZip ? Self.sevenZipProgressLines(data) : data)
+        // Listing output has no progress events. Decode once at EOF so even a
+        // multibyte filename split between two pipe reads remains intact.
+        if capturesListing { return }
         while let nl = buffer.firstIndex(of: 0x0A) {
             let lineData = buffer[buffer.startIndex..<nl]
             buffer.removeSubrange(buffer.startIndex...nl)
             let line = String(decoding: lineData, as: UTF8.self)
-            if !capturesListing, outputBytes > 1_048_576 { output = String(output.suffix(524_288)); outputBytes = output.utf8.count }
+            if monitoredTool == .sevenZip && line.allSatisfy(\.isWhitespace) { continue }
+            if outputBytes > 1_048_576 { output = String(output.suffix(524_288)); outputBytes = output.utf8.count }
             let clean = line.replacingOccurrences(of: "\u{8}", with: "") + "\n"
             output += clean; outputBytes += clean.utf8.count
-            if !capturesListing { parse(line) }
+            parse(line)
         }
-        if !capturesListing, !buffer.isEmpty, buffer.count < 4096 {
+        if !buffer.isEmpty, buffer.count < 4096 {
             parse(String(decoding: buffer, as: UTF8.self))
         }
     }
 
     private func flushPartial() {
         if !buffer.isEmpty {
-            output += String(decoding: buffer, as: UTF8.self).replacingOccurrences(of: "\u{8}", with: "")
+            let text = String(decoding: buffer, as: UTF8.self)
+            output += buffer.contains(8) ? text.replacingOccurrences(of: "\u{8}", with: "") : text
             buffer.removeAll()
         }
     }
@@ -620,7 +711,8 @@ final class RarJob {
         if let fileName { pendingFile = fileName }
         if let pct { pendingPercent = pct }
         let now = ProcessInfo.processInfo.systemUptime
-        guard let onEvent, now - lastEventTime >= 0.2 || pct == 100 else { return }
+        guard pendingFile != nil || pendingPercent != nil,
+              let onEvent, now - lastEventTime >= 0.2 || pct == 100 else { return }
         lastEventTime = now
         let file = pendingFile, progress = pendingPercent
         pendingFile = nil; pendingPercent = nil
@@ -639,7 +731,10 @@ enum Fmt {
         f.countStyle = .file
         return f
     }()
-    static func size(_ n: Int64) -> String { bytes.string(fromByteCount: n) }
+    static func size(_ n: Int64) -> String {
+        if (0..<1_000).contains(n) { return "\(n) " + P("bayt", n == 1 ? "byte" : "bytes") }
+        return bytes.string(fromByteCount: n)
+    }
 }
 
 func isDirectoryPath(_ path: String) -> Bool {

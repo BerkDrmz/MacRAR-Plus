@@ -24,6 +24,9 @@ with zipfile.ZipFile(root/'link.zip','w') as z:
 with tarfile.open(root/'links.tar','w') as t:
     e=tarfile.TarInfo('link');e.type=tarfile.SYMTYPE;e.linkname='../outside';t.addfile(e)
 (root/'broken.zip').write_bytes(b'PK\x03\x04broken archive')
+with zipfile.ZipFile(root / 'many-entries.zip', 'w') as archive:
+    for index in range(2300):
+        archive.writestr(f'Belgeler/{index}-Başlangıç.txt', b'abc')
 with tarfile.open(root/'bundle.tar.gz','w:gz') as t:t.add(data,arcname='Design Kit',filter=lambda e: e if not e.issym() else None)
 (root/'broken.tar.gz').write_bytes((root/'bundle.tar.gz').read_bytes()[:-30])
 for name, dot, mode in [('plain.tar',False,'w'),('dot.tar',True,'w'),('dot.tar.gz',True,'w:gz')]:

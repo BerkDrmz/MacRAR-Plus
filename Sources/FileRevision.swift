@@ -1,5 +1,21 @@
 import Foundation
 import CryptoKit
+import Darwin
+
+/// Read only the directory entry. Foundation's full attributes dictionary also
+/// fetches extended attributes, which can stall on a file provider or a parent.
+func fileStatusWithoutFollowingLinks(_ url: URL) throws -> stat {
+    try url.withUnsafeFileSystemRepresentation { path in
+        guard let path else { throw CocoaError(.fileReadInvalidFileName) }
+        var status = stat()
+        while Darwin.lstat(path, &status) != 0 {
+            let code = errno
+            if code == EINTR { continue }
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+        return status
+    }
+}
 
 /// Cheap snapshots for detecting changes without watchers or background polling.
 struct FileRevision: Equatable {
@@ -7,14 +23,14 @@ struct FileRevision: Equatable {
     let modified: Date
     let inode: UInt64
     static func read(_ url: URL) throws -> FileRevision {
-        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
-        return FileRevision(size: (attrs[.size] as? NSNumber)?.uint64Value ?? 0,
-                            modified: attrs[.modificationDate] as? Date ?? .distantPast,
-                            inode: (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0)
+        let status = try fileStatusWithoutFollowingLinks(url)
+        let time = status.st_mtimespec
+        let modified = Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / 1_000_000_000)
+        return FileRevision(size: UInt64(clamping: status.st_size), modified: modified, inode: status.st_ino)
     }
 }
 
-/// Strong checks run only at operation boundaries, in the utility queue.
+/// Strong checks run only at operation boundaries.
 struct ContentRevision: Equatable {
     let metadata: FileRevision
     let digest: Data
@@ -22,18 +38,28 @@ struct ContentRevision: Equatable {
     static func read(_ url: URL, cancelled: () -> Bool = { false }) throws -> ContentRevision {
         try ArchiveSafety.rejectLinks(in: url)
         let before = try FileRevision.read(url)
+        let digest = try contentDigest(url, cancelled: cancelled)
+        guard try FileRevision.read(url) == before else {
+            throw ArchiveSafetyError(message: P("Dosya okuma sırasında değişti. Yeniden deneyin.", "File changed while reading. Try again."))
+        }
+        return ContentRevision(metadata: before, digest: digest)
+    }
+
+    static func contentDigest(_ url: URL, cancelled: () -> Bool) throws -> Data {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hash = SHA256()
         while true {
             if cancelled() { throw CocoaError(.userCancelled) }
-            guard let chunk = try handle.read(upToCount: 1024 * 1024), !chunk.isEmpty else { break }
-            hash.update(data: chunk)
+            // FileHandle can retain autoreleased buffers until the entire operation finishes.
+            let more = try autoreleasepool { () throws -> Bool in
+                guard let chunk = try handle.read(upToCount: 1024 * 1024), !chunk.isEmpty else { return false }
+                hash.update(data: chunk)
+                return true
+            }
+            if !more { break }
         }
-        guard try FileRevision.read(url) == before else {
-            throw ArchiveSafetyError(message: P("Dosya okuma sırasında değişti. Yeniden deneyin.", "File changed while reading. Try again."))
-        }
-        return ContentRevision(metadata: before, digest: Data(hash.finalize()))
+        return Data(hash.finalize())
     }
 }
 
@@ -106,6 +132,11 @@ struct ArchiveRevision: Equatable {
             pattern = "^" + NSRegularExpression.escapedPattern(for: String(name[..<range.lowerBound])) + #"\.part\d+\.(rar|sfx)$"#
         } else if let range = name.range(of: #"\.\d{3,}$"#, options: .regularExpression) {
             pattern = "^" + NSRegularExpression.escapedPattern(for: String(name[..<range.lowerBound])) + #"\.\d{3,}$"#
+        } else if url.pathExtension.lowercased() == "zip" {
+            let base = url.deletingPathExtension()
+            if ["z01", "Z01"].contains(where: { FileManager.default.fileExists(atPath: base.appendingPathExtension($0).path) }) {
+                pattern = "^" + NSRegularExpression.escapedPattern(for: base.lastPathComponent) + #"\.(?:zip|z\d{2,})$"#
+            }
         } else if ["rar", "sfx"].contains(url.pathExtension.lowercased()) || url.pathExtension.range(of: #"^r\d\d$"#, options: [.regularExpression, .caseInsensitive]) != nil {
             let stem = NSRegularExpression.escapedPattern(for: url.deletingPathExtension().lastPathComponent)
             let legacy = "^" + stem + #"\.r\d\d$"#
@@ -113,10 +144,14 @@ struct ArchiveRevision: Equatable {
                 pattern = "^" + stem + #"\.(?:rar|sfx|r\d\d)$"#
             }
         }
+        let matcher = try pattern.map { try NSRegularExpression(pattern: $0, options: .caseInsensitive) }
         func paths() throws -> [URL] {
-            guard let pattern else { return [url] }
+            guard let matcher else { return [url] }
             return try FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)
-                .filter { $0.lastPathComponent.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil }
+                .filter {
+                    let file = $0.lastPathComponent
+                    return matcher.firstMatch(in: file, range: NSRange(file.startIndex..., in: file)) != nil
+                }
                 .sorted { $0.lastPathComponent < $1.lastPathComponent }
         }
         let files = try paths()

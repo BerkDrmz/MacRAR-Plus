@@ -1,3 +1,43 @@
+# MacRAR Plus 2.4.7
+
+Finder extraction now verifies the opening snapshot once at extraction preflight, covering both listing and preflight. This saves one full read of every volume. The final comparison before committing files and the checks for existing document listings remain in place. Build 21.
+
+# MacRAR Plus 2.4.6
+
+ZIP and 7z progress follows successive counters on the same line, including long single-file operations. Password diagnostics following progress updates remain visible. Build 20.
+
+# MacRAR Plus 2.4.5
+
+Finder test and extraction commands now list archives off the main thread and offer cancellation during long reads.
+
+7z store mode uses Copy, and fast levels keep their smaller dictionaries under energy limits. Reopening a 7z archive with a supplied password preserves the distinction between encrypted names and encrypted data. Asynchronous password retries reuse the opening snapshot and still compare all parts after listing. Build 19.
+
+# MacRAR Plus 2.4.4
+
+List every RAR volume, consolidate marked file fragments and handle header password errors even when the engine also reports a missing volume. Recognize classic .z01/.zip sets and check their parts together. Give interactive archive work higher scheduling priority while retaining the configured thread and dictionary limits. Build 18.
+
+Selected extraction uses the exact Unicode spelling stored in the archive for canonically equivalent names.
+
+Large file verification releases each 1 MiB read buffer immediately after hashing it.
+
+Recognize ZIP password errors printed on the same line as progress counters.
+
+# MacRAR Plus 2.4.3
+
+Archive loading now reads file type, size, modification time and inode directly with lstat. This avoids waiting for extended attributes on the ZIP file or its parent directories. The app still checks for symlinks and verifies the archive contents before and after listing. Build 17.
+
+# MacRAR Plus 2.4.2
+
+Finder requests arriving after startup now run in the existing document session. Pending commands run in sequence, and the app keeps open documents visible when a command finishes. Request validation and one-time consumption are unchanged. Build 16.
+
+Creating an archive inside its own input directory is now blocked even when macOS reports different system path aliases for the source and destination. Progress panels no longer animate on opening or closing, so repeated operations can continue when the screen locks.
+
+# MacRAR Plus 2.4.1
+
+Opening several archives now reserves one window per distinct path. A retry processes only failed queue entries. Stopping a batch during listing updates all scheduled rows. Extraction protects the original archive and its volumes in both the conflict dialog and the final write plan.
+
+Archive listings decode in one pass. The file tree is prepared off the main thread, and large searches discard superseded results. Filtered folders open in context. Empty archives and empty searches have separate actions. Build 15.
+
 # MacRAR Plus 2.4.0
 
 The new Finder extension puts ZIP, RAR and custom compression commands directly on the context menu. Archives get extraction destinations and integrity testing. The app menu includes extension management and a ZIP-only default setting.

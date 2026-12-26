@@ -269,6 +269,9 @@ final class ProgressPanel: NSWindowController {
     func show(on host: NSWindow?) {
         self.host = host
         guard let w = window else { return }
+        // Short operations can create many panels. AppKit can keep their
+        // animation workers waiting indefinitely while the display is locked.
+        w.animationBehavior = .none
         resizeToFit(animate: false)
         if ProcessInfo.processInfo.environment["MACRAR_DEBUG_DETAILS"] != nil { toggleDetails() }
         if ProcessInfo.processInfo.environment["MACRAR_DEBUG_DETAILS"] == "toggle" { toggleDetails() }
@@ -317,7 +320,7 @@ final class ProgressPanel: NSWindowController {
         if let f {
             let v = min(1, max(0, f))
             bar.fraction = v
-            var text = LF("%%%d", Int(v * 100))
+            var text = LF("%%%d", Int((v * 100).rounded()))
             let elapsed = Date().timeIntervalSince(startTime)
             if v >= 0.02, v < 1, elapsed > 2 {
                 let remaining = elapsed * (1 - v) / v

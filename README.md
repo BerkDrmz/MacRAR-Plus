@@ -1,5 +1,13 @@
 # MacRAR Plus
 
+**[MacRAR Plus 2.4.7](https://github.com/BerkDrmz/MacRAR-Plus/releases/tag/v2.4.7)** removes one full archive read from Finder extraction, including multipart archives. [Release notes in Turkish](docs/plus/2.4.7.tr.md)
+
+**2.4.6** keeps progress moving during long ZIP and 7z operations. [Release notes in Turkish](docs/plus/2.4.6.tr.md)
+
+**2.4.3** reads the file status needed for opening ZIP archives without requesting extended attributes for the archive or its parent folders. [Release notes in Turkish](docs/plus/2.4.3.tr.md)
+
+**2.4.1** keeps each archive in its own window when opening several at once. Large searches run in the background. Open a folder in the results to return to its location in the tree. Extraction protects the source archive and its volumes from overwrite. [Release notes in Turkish](docs/plus/2.4.1.tr.md)
+
 **[MacRAR Plus 2.4.0](https://github.com/BerkDrmz/MacRAR-Plus/releases/tag/v2.4.0)** adds direct Finder commands for ZIP, RAR and extraction. Inside the app, [filtered extraction](docs/plus/2.4.0.tr.md) lets you search for `ext:pdf` or choose a file type, check the total size and click **Extract matches…** to keep the folder structure.
 
 An enhanced native macOS archive workspace. Original source copyright notices and the MIT license are preserved in [LICENSE](LICENSE). See [Türkçe kullanım ve teknik notlar](README.tr.md) for complete setup, behavior and limitations.

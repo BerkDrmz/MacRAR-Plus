@@ -51,15 +51,20 @@ enum FileCategory: String, CaseIterable {
 struct MatchingFiles {
     private(set) var paths: [String] = []
     private(set) var size: Int64 = 0
+    let folderCount: Int
 
     init(_ rows: [Node]) {
         for row in rows where !row.isDir {
             paths.append(row.path)
             size += row.totalSize
         }
+        folderCount = rows.count - paths.count
     }
 
     var countLabel: String {
+        if paths.isEmpty && folderCount > 0 {
+            return P("\(folderCount) eşleşen klasör", folderCount == 1 ? "1 matching folder" : "\(folderCount) matching folders")
+        }
         let count = paths.count
         return P("\(count) eşleşen dosya", count == 1 ? "1 matching file" : "\(count) matching files")
     }
@@ -94,12 +99,14 @@ final class WorkspaceModel: ObservableObject {
     var extractAll: () -> Void = {}
     var extractMatches: () -> Void = {}
     var clearFilter: () -> Void = {}
+    var cancelLoading: () -> Void = {}
+    var addFiles: () -> Void = {}
     var filter: (FileCategory) -> Void = { _ in }
     var openPath: (String) -> Void = { _ in }
     var dropped: ([String]) -> Void = { _ in }
 
     var canExtract: Bool {
-        guard info != nil, !loading, !searchPending else { return false }
+        guard info?.entries.isEmpty == false, !loading, !searchPending else { return false }
         return selectionCount > 0 || matches?.paths.isEmpty != true
     }
 
@@ -125,20 +132,52 @@ final class WorkspaceModel: ObservableObject {
     }
 }
 
+struct ArchivePlaceholder: View {
+    @ObservedObject var model: WorkspaceModel
+    private var filtered: Bool { model.matches != nil }
+
+    var body: some View {
+        VStack(spacing: 9) {
+            Image(systemName: filtered ? "magnifyingglass" : "archivebox")
+                .font(.system(size: 28, weight: .regular)).foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Text(filtered ? P("Eşleşme bulunamadı", "No matches found") : P("Bu arşiv boş", "This archive is empty"))
+                .font(.system(size: 16, weight: .semibold))
+            if filtered {
+                Text(P("Aramayı değiştir veya tüm dosyalara dön.", "Try another search or return to all files."))
+                    .foregroundStyle(.secondary)
+                Button(action: model.clearFilter) {
+                    Label(P("Tümünü göster", "Show all"), systemImage: "arrow.uturn.backward")
+                }.help(P("Aramayı ve filtreleri temizle", "Clear search and filters") + " (⇧⌘F)")
+            } else if model.info?.supportsModification == true {
+                Button(action: model.addFiles) {
+                    Label(P("Dosya ekle…", "Add files…"), systemImage: "plus")
+                }
+            }
+        }.multilineTextAlignment(.center).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
 struct ArchiveHeader: View {
     @ObservedObject var model: WorkspaceModel
     var body: some View {
         HStack(spacing: 12) {
+            Image(systemName: model.archiveEncrypted ? "lock.fill" : "doc.zipper")
+                .font(.system(size: 20)).foregroundStyle(Color.accentColor)
+                .accessibilityLabel(model.archiveEncrypted ? P("Şifreli arşiv", "Encrypted archive") : P("Arşiv", "Archive"))
+                .help(model.archiveEncrypted ? P("Şifreli içerik var", "Contains encrypted items") : P("Arşiv", "Archive"))
             VStack(alignment: .leading, spacing: 4) {
                 Text(model.info.map { ($0.path as NSString).lastPathComponent } ?? "MacRAR Plus")
                     .font(.system(size: 14, weight: .semibold)).lineLimit(1).truncationMode(.middle)
                 if model.info != nil {
-                    Text("\(model.archiveFileCount) " + P("dosya", "files") + " · " + Fmt.size(model.archiveTotalSize))
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                    Text("\(model.archiveFileCount) " + P("dosya", model.archiveFileCount == 1 ? "file" : "files") + " · " + Fmt.size(model.archiveTotalSize))
+                        .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
             Spacer(minLength: 12)
-            if model.matches != nil {
+            if model.loading {
+                Button(P("İptal", "Cancel"), action: model.cancelLoading)
+            } else if model.matches != nil || model.searchPending {
                 Button(action: model.clearFilter) {
                     Label(P("Temizle", "Clear"), systemImage: "xmark.circle.fill")
                 }.buttonStyle(.borderless).fixedSize()
@@ -151,7 +190,7 @@ struct ArchiveHeader: View {
                         else { Text(category.title) }
                     }
                 }
-            } label: { Label(model.category.title, systemImage: "line.3.horizontal.decrease") }
+            } label: { Label(model.category.title, systemImage: model.category == .all ? "line.3.horizontal.decrease" : model.category.symbol) }
                 .menuStyle(.borderlessButton).fixedSize().disabled(model.loading || model.info == nil)
                 .help(P("Dosyaları türüne göre göster", "Show files by type"))
         }.padding(.horizontal, 18).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -163,13 +202,17 @@ struct ArchiveActions: View {
     @ObservedObject var model: WorkspaceModel
     private var showingMatches: Bool { model.selectionCount == 0 && model.matches != nil }
     private var summary: String {
+        if model.searchPending { return P("Aranıyor…", "Searching…") }
+        if model.info?.entries.isEmpty == true { return P("0 dosya", "0 files") }
         if model.selectionCount == 1 { return P("1 öğe seçili", "1 item selected") }
         if model.selectionCount > 1 { return "\(model.selectionCount) " + P("öğe seçili", "items selected") }
         return model.matches?.countLabel ?? P("Tüm dosyalar", "All files")
     }
     private var detail: String {
+        if model.searchPending || model.info?.entries.isEmpty == true { return "" }
         if model.selectionCount > 0 { return Fmt.size(model.selectedSize) }
         if let matches = model.matches {
+            if matches.paths.isEmpty && matches.folderCount > 0 { return P("Bir klasör seç", "Select a folder") }
             return matches.paths.isEmpty ? P("Filtreyi temizle · ⇧⌘F", "Clear filters · ⇧⌘F") : Fmt.size(matches.size)
         }
         return P("Bir dosya seç veya tümünü çıkart", "Select a file or extract everything")
@@ -197,6 +240,7 @@ struct ArchiveActions: View {
             }.buttonStyle(.borderedProminent).fixedSize()
                 .disabled(!model.canExtract).help(extractHelp)
         }.controlSize(.large).padding(.horizontal, 18).frame(maxWidth: .infinity, maxHeight: .infinity)
+            .disabled(model.searchPending)
             .background(Color(nsColor: .windowBackgroundColor)).disabled(model.loading || model.info == nil)
     }
 }
@@ -249,7 +293,7 @@ struct ArchiveInspector: View {
 }
 
 func archiveSize(_ path: String) -> Int64 {
-    ((try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? NSNumber)?.int64Value ?? 0
+    (try? fileStatusWithoutFollowingLinks(URL(fileURLWithPath: path)).st_size) ?? 0
 }
 
 struct WelcomeView: View {
@@ -267,7 +311,10 @@ struct WelcomeView: View {
                     Text(model.loading ? model.loadName : P("Bir arşivi aç veya dosyalarını sıkıştır.", "Open an archive or compress your files."))
                         .font(.system(size: 13)).foregroundStyle(.secondary)
                 }
-                if model.loading { ProgressView().padding(20) }
+                if model.loading {
+                    ProgressView().padding(8)
+                    Button(P("İptal", "Cancel"), action: model.cancelLoading)
+                }
                 else {
                     HStack(spacing: 12) {
                         Button(action: model.open) { Label(P("Arşiv aç", "Open archive"), systemImage: "folder").padding(.horizontal, 12) }.buttonStyle(.borderedProminent)

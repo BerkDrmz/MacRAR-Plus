@@ -19,11 +19,13 @@ final class BatchModel: ObservableObject {
     @Published var running = false
     @Published var stopRequested = false
     weak var host: NSWindow?
-    var finishedCount: Int { items.filter { $0.finished }.count }
+    var finishedCount: Int { items.lazy.filter { $0.finished }.count }
     func add(_ paths: [String]) {
         guard !running else { return }
         let normalized = AppDelegate.dedupeVolumes(paths.filter { Formats.isArchive($0) }.map(AppDelegate.resolved))
-        for path in normalized where !items.contains(where: { $0.path == path }) { items.append(BatchItem(path: path)) }
+        var existing = Set(items.map(\.path))
+        let additions = normalized.filter { existing.insert($0).inserted }.map { BatchItem(path: $0) }
+        if !additions.isEmpty { items.append(contentsOf: additions) }
     }
     func choose() { add(Dialogs.chooseFiles(title: P("Toplu işlem için arşiv seç", "Choose archives for batch processing"), prompt: L("Ekle"), archivesOnly: true)) }
     func chooseDestination() {
@@ -34,17 +36,23 @@ final class BatchModel: ObservableObject {
     func retryFailed() { start(onlyFailed: true) }
     func start(onlyFailed: Bool = false) {
         guard !running, !items.isEmpty else { return }
-        pendingIndices = items.indices.filter { !onlyFailed || items[$0].success != true }
+        pendingIndices = items.indices.filter { !onlyFailed || items[$0].success == false }
         guard !pendingIndices.isEmpty else { return }
         running = true; stopRequested = false
-        for i in pendingIndices { items[i].finished = false; items[i].success = nil; items[i].detail = nil; items[i].cancelled = false; items[i].status = P("Bekliyor", "Waiting") }
+        var pending = items
+        for i in pendingIndices {
+            pending[i].finished = false; pending[i].success = nil; pending[i].detail = nil
+            pending[i].cancelled = false; pending[i].destination = nil
+            pending[i].status = P("Bekliyor", "Waiting")
+        }
+        items = pending
         next(0)
     }
     func next(_ position: Int) {
         guard position < pendingIndices.count, !stopRequested else {
             running = false
             if stopRequested {
-                for i in items.indices where !items[i].finished { items[i].status = P("Durduruldu", "Stopped") }
+                for i in pendingIndices where !items[i].finished { items[i].status = P("Durduruldu", "Stopped") }
             }
             return
         }
@@ -54,7 +62,7 @@ final class BatchModel: ObservableObject {
         let path = items[index].path
         Ops.listAsync(archive: path, password: nil) { [self] info, password in
             guard let info else { finish(index, position: position, ok: false, dest: nil); return }
-            guard !stopRequested else { running = false; items[index].status = P("Durduruldu", "Stopped"); return }
+            guard !stopRequested else { next(position); return }
             items[index].status = testing ? P("Test ediliyor…", "Testing…") : P("Çıkartılıyor…", "Extracting…")
             if testing {
                 Ops.test(info: info, password: password, host: host, quiet: true) { [self] ok, _ in finish(index, position: position, ok: ok, dest: nil) }

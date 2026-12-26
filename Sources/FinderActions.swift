@@ -13,7 +13,7 @@ enum ArchiveNames {
     static func isArchive(_ path: String) -> Bool {
         let ext = (path as NSString).pathExtension.lowercased()
         if openable.contains(ext) || ext.range(of: #"^\d{3,}$"#, options: .regularExpression) != nil { return true }
-        return ext.range(of: #"^r\d\d$"#, options: .regularExpression) != nil
+        return ext.range(of: #"^(?:r\d\d|z\d{2,})$"#, options: .regularExpression) != nil
     }
 }
 
