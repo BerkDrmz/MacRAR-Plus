@@ -1,5 +1,17 @@
 # MacRAR Plus
 
+## Finder performans karşılaştırması
+
+2.4.13 ölçümlerinde uygulama açıkken şifreli, sıkıştırılmış, dört parçalı RAR5 arşivlerinde elde edilen ortancalar aşağıdadır.
+
+| Çıktı | MacRAR Plus | UnRAR 7.23 | Süre azalması |
+|---|---:|---:|---:|
+| 1 GiB normal | 1,126 sn | 1,413 sn | %20,3 |
+| 1 GiB solid | 1,115 sn | 1,435 sn | %22,3 |
+| 4,125 GiB solid | 5,065 sn | 5,861 sn | %13,6 |
+
+Apple M4, 16 GB, dahili disk ve adaptör bağlı. İlk iki test dört, son test üç tur sürdü. Finder isteği ile doğrudan UnRAR çıkarma süreleri karşılaştırıldı. Sonuçlar bu veri ve donanım için geçerlidir. 2.4.14 için yeniden performans ölçümü yapılmadı. [Ham süreler ve yöntem](docs/plus/2.4.13-Finder-performance.tr.md)
+
 **2.4.14** komut satırından çalıştırılan arşiv işlemleri başarısız olduğunda veya iptal edildiğinde 1 döndürür. [Sürüm notları ve kullanım](docs/plus/2.4.14.tr.md)
 
 **2.4.13** Finder’da sıkıştırılmış çok parçalı RAR5 ve solid arşivlerin çıkartılmasını hızlandırır. [Sürüm ve derleme notları](docs/plus/2.4.13.tr.md)

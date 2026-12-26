@@ -1,5 +1,17 @@
 # MacRAR Plus
 
+## Finder performance comparison
+
+The following medians come from 2.4.13 tests with the app already open, using encrypted, compressed, four-part RAR5 archives.
+
+| Output | MacRAR Plus | UnRAR 7.23 | Time reduction |
+|---|---:|---:|---:|
+| 1 GiB normal | 1.126 s | 1.413 s | 20.3% |
+| 1 GiB solid | 1.115 s | 1.435 s | 22.3% |
+| 4.125 GiB solid | 5.065 s | 5.861 s | 13.6% |
+
+Apple M4, 16 GB, internal disk, AC power. Four rounds for each 1 GiB test and three for the larger test. Finder requests were compared with direct UnRAR extraction. Results apply to this data and hardware. Performance was not remeasured for 2.4.14. [Raw times and methodology in Turkish](docs/plus/2.4.13-Finder-performance.tr.md)
+
 **2.4.14** returns exit code 1 when an archive command fails or is cancelled. Batch extraction and integrity checks continue after an error and report the overall result. [Turkish release notes](docs/plus/2.4.14.tr.md)
 
 **2.4.13** accelerates compressed multipart RAR5 extraction in Finder, including solid archives. Builds use the [UnRAR source](https://www.rarlab.com/rar_add.htm) under its [own license](Accelerator/unrar-license.txt). Cache the pinned source in `tools/unrarsrc-7.3.3.tar.gz` for offline builds. [Turkish release notes](docs/plus/2.4.13.tr.md)
