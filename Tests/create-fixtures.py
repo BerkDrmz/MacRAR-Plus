@@ -21,6 +21,15 @@ with zipfile.ZipFile(root/'traversal.zip','w') as z:z.writestr('../escape.txt','
 with zipfile.ZipFile(root/'absolute.zip','w') as z:z.writestr('/tmp/macrarplus-escape.txt','must never escape')
 with zipfile.ZipFile(root/'link.zip','w') as z:
     e=zipfile.ZipInfo('link');e.create_system=3;e.external_attr=(0o120777<<16);z.writestr(e,'../outside')
+with zipfile.ZipFile(root/'project.zip','w') as z:
+    z.writestr('src/paket/çalıştır.js', b'file content')
+    z.writestr('src/other.txt', b'ordinary')
+    e=zipfile.ZipInfo('src/.bin/demo');e.create_system=3;e.external_attr=(0o120777<<16)
+    z.writestr(e, '../paket/çalıştır.js')
+with zipfile.ZipFile(root/'sidecars.zip','w') as z:
+    z.writestr('Folder/öğe.txt', b'content')
+    z.writestr('__MACOSX/Folder/._öğe.txt', b'metadata')
+    z.writestr('._root', b'user data')
 with tarfile.open(root/'links.tar','w') as t:
     e=tarfile.TarInfo('link');e.type=tarfile.SYMTYPE;e.linkname='../outside';t.addfile(e)
 (root/'broken.zip').write_bytes(b'PK\x03\x04broken archive')

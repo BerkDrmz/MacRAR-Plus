@@ -91,12 +91,13 @@ struct TransferRevision: Equatable {
             return type == .typeDirectory
         }
         if try append(root, name: "") {
-            var failure: Error?
-            guard let iterator = fm.enumerator(at: root, includingPropertiesForKeys: nil, errorHandler: { _, error in failure = error; return false }) else { throw CocoaError(.fileReadUnknown) }
-            for case let child as URL in iterator {
-                _ = try append(child, name: String(child.path.dropFirst(root.path.count + 1)))
+            var pending = [(root, "")]
+            while let (folder, prefix) = pending.popLast() {
+                for child in try ArchiveSafety.directoryChildren(folder) {
+                    let name = prefix + child.lastPathComponent
+                    if try append(child, name: name) { pending.append((child, name + "/")) }
+                }
             }
-            if let failure { throw failure }
         }
         return TransferRevision(nodes: nodes)
     }

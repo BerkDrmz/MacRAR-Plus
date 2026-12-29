@@ -20,6 +20,10 @@ enum Ops {
             try options.validatePassword()
             guard !names.isEmpty else { throw ArchiveSafetyError(message: P("Önce dosya seçin.", "Select files first.")) }
             try ArchiveSafety.validateSelection(info, names: names)
+            guard !info.selectionContainsZIPLinks(names) else {
+                throw ArchiveSafetyError(message: P("Bağlantı içeren seçimler yeniden sıkıştırılamaz. Klasöre Çıkart seçeneğini kullanın.",
+                                                    "Selections with links cannot be repacked. Use Extract to Folder."))
+            }
             let destination = URL(fileURLWithPath: options.archivePath).standardizedFileURL
             try ArchiveSafety.rejectLinks(in: destination)
             try ArchiveCreation.requireAvailable(destination)
@@ -173,10 +177,11 @@ enum Ops {
 
     /// Only command extraction can use a transient watch. Never return an
     /// unverified listing to a document window or an archive mutation.
-    static func extractForCommand(_ archive: String, dest: String, opening: FinderRead? = nil, completion: @escaping (Bool) -> Void) {
+    static func extractForCommand(_ archive: String, dest: String, isParent: Bool = false, opening: FinderRead? = nil, completion: @escaping (Bool) -> Void) {
         listForCommand(archive, verification: .atExtractionPreflight, opening: opening) { info, password in
             guard let info, info.revision != nil || info.volumeWatch != nil else { completion(false); return }
-            extract(info: info, names: nil, dest: dest, password: password, host: nil) { ok, _ in completion(ok) }
+            let target = info.extractionDestination(dest, isParent: isParent, names: nil)
+            extract(info: info, names: nil, dest: target, password: password, host: nil) { ok, _ in completion(ok) }
         }
     }
 
@@ -313,13 +318,13 @@ enum Ops {
                     }
                     switch revision {
                     case .verified(let opening):
+                        info.revision = opening
                         if verification == .afterParsing {
                             guard try ArchiveRevision.read(URL(fileURLWithPath: archive), cancelled: { cancellation.cancelled }) == opening else {
                                 throw ArchiveSafetyError(message: P("Arşiv okuma sırasında değişti; listeyi yeniden yükleyin.", "Archive changed while listing; reload it."))
                             }
-                            try ArchiveSafety.validateEntries(info.entries)
+                            try ArchiveSafety.validateListing(info)
                         }
-                        info.revision = opening
                     case .watching(let watch):
                         try watch.check()
                         info.volumeWatch = watch
@@ -397,7 +402,8 @@ enum Ops {
                 return [(.sevenZip, ["x", "-so"] + RarRunner.passwordArgs7z(password) + ["--", info.path]),
                         (.sevenZip, inner)]
             }
-            var args = ["x", "-spd", "-y", "-bsp1", "-bb1", ow] + RarRunner.passwordArgs7z(password) + ["-o" + dest, "--", info.path]
+            let linkPolicy = info.details == "zip" ? ["-snl-", "-snh-"] : []
+            var args = ["x", "-spd", "-y", "-bsp1", "-bb1", ow] + linkPolicy + RarRunner.passwordArgs7z(password) + ["-o" + dest, "--", info.path]
             if let names { args += names }
             return [(.sevenZip, args)]
         }
@@ -461,49 +467,50 @@ enum Ops {
             if let revision = info.revision {
                 guard try ArchiveRevision.read(URL(fileURLWithPath: info.path), cancelled: { token.cancelled }) == revision else { throw ArchiveSafetyError(message: P("Arşiv değişti. Listeyi yeniden yükleyin.", "Archive changed. Reload the listing.")) }
             }
-            try ArchiveSafety.validateEntries(info.entries)
+            try ArchiveSafety.validateListing(info)
             let resolved = try ArchiveSafety.validateSelection(info, names: names)
             let entries = ArchiveSafety.selectedEntries(info, names: resolved)
             try ArchiveSafety.validateDestination(dest, entries: entries, cancelled: { token.cancelled })
-            let collisions = try ArchiveCollision.find(entries: entries, destination: dest, protecting: info)
-            return (collisions, resolved)
+            let links = try ZIPFileLink.prepare(entries, archive: info.path, destination: dest, token: token)
+            let collisions = links.isEmpty ? try ArchiveCollision.find(entries: entries, destination: dest, protecting: info) : []
+            return (collisions, resolved, links)
         }) { result in
             switch result {
             case .failure(let error):
                 ArchiveLibrary.shared.record(P("Çıkarma", "Extraction"), archive: info.path, success: false, detail: error.localizedDescription, cancelled: (error as? CocoaError)?.code == .userCancelled)
                 if (error as? CocoaError)?.code != .userCancelled { Dialogs.error(P("Çıkarma engellendi", "Extraction blocked"), error.localizedDescription) }
                 completion(false, password)
-            case .success(let (collisions, resolved)):
+            case .success(let (collisions, resolved, links)):
                 guard let policies = CollisionDialog.run(collisions) else {
                     ArchiveLibrary.shared.record(P("Çıkarma", "Extraction"), archive: info.path, success: false, detail: P("Çakışma kararı iptal edildi.", "Collision decision cancelled."), cancelled: true)
                     completion(false, password); return
                 }
-                extractAfterPreflight(info: info, names: resolved, dest: dest, password: password, host: host, quiet: quiet, policies: policies, completion: completion)
+                extractAfterPreflight(info: info, names: resolved, dest: dest, password: password, host: host, quiet: quiet, policies: policies, links: links, completion: completion)
             }
         }
     }
 
-    private static func extractAfterPreflight(info: ArchiveInfo, names: [String]?, dest: String, password: String?, host: NSWindow?, quiet: Bool, policies: [String: ArchiveSafety.Collision], completion: @escaping (Bool, String?) -> Void) {
+    private static func extractAfterPreflight(info: ArchiveInfo, names: [String]?, dest: String, password: String?, host: NSWindow?, quiet: Bool, policies: [String: ArchiveSafety.Collision], links: [ZIPFileLink], completion: @escaping (Bool, String?) -> Void) {
         var pw = password
         if needsPassword(info: info, names: names), pw == nil {
             guard let p = Dialogs.askPassword(archiveName: name(info.path)) else { completion(false, nil); return }
             pw = p
         }
         let count = names == nil ? info.entries.count : nil
-        runExtract(info: info, names: names, dest: dest, password: pw, mode: .overwrite, host: host, count: count, quiet: quiet, policies: policies, completion: completion)
+        runExtract(info: info, names: names, dest: dest, password: pw, mode: .overwrite, host: host, count: count, quiet: quiet, policies: policies, links: links, completion: completion)
     }
 
     private static func runExtract(info: ArchiveInfo, names: [String]?, dest: String, password: String?, mode: OverwriteArg,
-                                   host: NSWindow?, count: Int?, quiet: Bool, policies: [String: ArchiveSafety.Collision] = [:], completion: @escaping (Bool, String?) -> Void) {
+                                   host: NSWindow?, count: Int?, quiet: Bool, policies: [String: ArchiveSafety.Collision], links: [ZIPFileLink], completion: @escaping (Bool, String?) -> Void) {
         let fm = FileManager.default
         let destination = URL(fileURLWithPath: dest)
         // Only publish a complete new sibling. Existing folders still pass
         // through the collision policy and per-entry commit.
-        let publishFolder = info.volumeWatch != nil && names == nil && host == nil &&
+        let publishFolder = !links.isEmpty || (info.volumeWatch != nil && names == nil && host == nil &&
             dest == folderNamedAfterArchive(info.path) && policies.isEmpty &&
             destination.deletingLastPathComponent().standardizedFileURL.path ==
                 URL(fileURLWithPath: info.path).deletingLastPathComponent().standardizedFileURL.path &&
-            !fm.fileExists(atPath: dest)
+            !fm.fileExists(atPath: dest))
         let parent = publishFolder ? destination.deletingLastPathComponent() : destination
         let staging = parent.appendingPathComponent(".macrarplus-stage-\(UUID().uuidString)")
         do {
@@ -523,7 +530,7 @@ enum Ops {
             if r.wrongPassword {
                 try? fm.removeItem(at: staging)
                 guard let pw = Dialogs.askPassword(archiveName: name(info.path), wrong: true) else { completion(false, password); return }
-                runExtract(info: info, names: names, dest: dest, password: pw, mode: mode, host: host, count: count, quiet: quiet, policies: policies, completion: completion)
+                runExtract(info: info, names: names, dest: dest, password: pw, mode: mode, host: host, count: count, quiet: quiet, policies: policies, links: links, completion: completion)
                 return
             }
             guard r.ok else {
@@ -540,9 +547,14 @@ enum Ops {
                 if let revision = info.revision {
                     guard try ArchiveRevision.read(URL(fileURLWithPath: info.path), cancelled: { token.cancelled }) == revision else { throw ArchiveSafetyError(message: P("Arşiv çıkarma sırasında değişti; hedef korundu.", "Archive changed during extraction; destination preserved.")) }
                 }
-                try ArchiveSafety.validateExtracted(staging, entries: ArchiveSafety.selectedEntries(info, names: names))
+                let selected = ArchiveSafety.selectedEntries(info, names: names)
+                try ArchiveSafety.validateExtracted(staging, entries: links.isEmpty ? selected : selected.filter { !$0.isArchiveLink })
                 try info.volumeWatch?.check()
                 if publishFolder {
+                    for link in links {
+                        try token.check()
+                        try link.restore(in: staging)
+                    }
                     try ArchiveSafety.publishNewFolder(staging, to: destination, token: token)
                     published = true
                     return
@@ -891,7 +903,7 @@ enum Ops {
             catch { Dialogs.error(P("Dosyalar korunuyor", "Files protected"), error.localizedDescription); completion(false, password); return }
         }
         guard info.supportsModification else {
-            Dialogs.error(L("Desteklenmiyor"), L("tar.gz / tar.xz türü arşivlere dosya eklenemez. Yeni bir arşiv oluşturun."))
+            Dialogs.error(L("Desteklenmiyor"), P("Bu arşiv salt okunur. Yeni bir arşiv oluşturun.", "This archive is read-only. Create a new archive."))
             completion(false, password); return
         }
         var pw = password

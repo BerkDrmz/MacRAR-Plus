@@ -262,7 +262,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             print("\(n) hızlı eylem kuruldu: \(QuickActions.servicesDir)")
             commandFinished(success: n == QuickActions.actions.count)
         case .extractHere(let a):
-            processArchives(Self.dedupeVolumes(a), dest: { ($0 as NSString).deletingLastPathComponent })
+            processArchives(Self.dedupeVolumes(a), dest: { ($0 as NSString).deletingLastPathComponent }, isParent: true)
         case .extractFolder(let a):
             processArchives(Self.dedupeVolumes(a), dest: { Ops.folderNamedAfterArchive($0) })
         case .extractTo(let a):
@@ -272,7 +272,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                                initial: (first as NSString).deletingLastPathComponent) else {
                 commandFinished(success: false); return
             }
-            processArchives(list, dest: { _ in d })
+            processArchives(list, dest: { _ in d }, isParent: true)
         case .test(let a):
             testArchives(Self.dedupeVolumes(a))
         case .compress(let existing, let format):
@@ -323,13 +323,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return result
     }
 
-    private func processArchives(_ archives: [String], dest: @escaping (String) -> String, index: Int = 0, allOK: Bool = true) {
+    private func processArchives(_ archives: [String], dest: @escaping (String) -> String, isParent: Bool = false, index: Int = 0, allOK: Bool = true) {
         guard index < archives.count else { commandFinished(success: !archives.isEmpty && allOK); return }
         let a = archives[index]
         let prepared = opening ?? Ops.FinderRead(.extractHere([a]))
         opening = nil
-        Ops.extractForCommand(a, dest: dest(a), opening: prepared) { [weak self] ok in
-            self?.processArchives(archives, dest: dest, index: index + 1, allOK: allOK && ok)
+        Ops.extractForCommand(a, dest: dest(a), isParent: isParent, opening: prepared) { [weak self] ok in
+            self?.processArchives(archives, dest: dest, isParent: isParent, index: index + 1, allOK: allOK && ok)
         }
     }
 

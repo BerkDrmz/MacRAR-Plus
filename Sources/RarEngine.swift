@@ -33,6 +33,8 @@ struct ArchiveInfo {
     var headersEncrypted: Bool = false
     var revision: ArchiveRevision? = nil
     var volumeWatch: VolumeWatch?
+    // Cached at listing time so toolbar checks do not rescan large projects.
+    var zipLinkNames: [String] = []
     /// tar.gz / tar.xz gibi: dış katman 7zz ile açılıp iç tar'a aktarılır
     var tarCompressed: Bool { Formats.isTarCompressed(path) }
 
@@ -60,7 +62,7 @@ struct ArchiveInfo {
     /// Dosya ekleme / silme desteklenir mi?
     var supportsModification: Bool {
         let ext = (path as NSString).pathExtension.lowercased()
-        return !tarCompressed && ["rar", "7z", "zip", "tar"].contains(ext) && !details.contains("volume")
+        return zipLinkNames.isEmpty && !tarCompressed && ["rar", "7z", "zip", "tar"].contains(ext) && !details.contains("volume")
     }
 }
 
@@ -516,6 +518,7 @@ enum RarRunner {
         if solid { parts.append("solid") }
         if volumes > 1 { parts.append("\(volumes) volume") }
         var info = ArchiveInfo(path: path, kind: .other, details: parts.joined(separator: ", "), entries: entries)
+        if type == "zip" { info.zipLinkNames = entries.compactMap { $0.isArchiveLink ? $0.name : nil } }
         info.headersEncrypted = false
         // Pure parser: operation boundaries attach a verified revision.
         return info

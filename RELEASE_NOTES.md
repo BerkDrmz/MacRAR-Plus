@@ -1,3 +1,9 @@
+# MacRAR Plus 2.4.15
+
+Project ZIPs containing Unix file symlinks can now be browsed read-only. Extraction verifies relative targets against the selected regular files, checks link payload sizes and CRCs, and creates links only after validating the staged files. A new folder is published exclusively, with a numbered name if needed. Ordinary selections retain their existing destination and collision handling. Build 29.
+
+Staging, merge and rollback now include AppleDouble files that macOS directory listings can hide. This fixes false file-list mismatches in Finder ZIPs and ensures hidden entries receive the same validation as visible files.
+
 # MacRAR Plus 2.4.14
 
 Direct archive commands now return 0 on success and 1 on failure or cancellation. Extraction and integrity checks process the rest of a batch after an error. Missing compression inputs prevent partial archives. Later Finder requests preserve the original command result and open document sessions. Build 28.

@@ -658,7 +658,7 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     @objc func extractToFolder(_ sender: Any?) {
         guard let info else { return }
-        doExtract(names: nil, dest: Ops.folderNamedAfterArchive(info.path))
+        doExtract(names: nil, dest: Ops.folderNamedAfterArchive(info.path), isParent: false)
     }
 
     @objc func extractTo(_ sender: Any?) {
@@ -696,8 +696,9 @@ final class ArchiveWindowController: NSWindowController, NSWindowDelegate, NSMen
         doExtract(names: names, dest: dest)
     }
 
-    private func doExtract(names: [String]?, dest: String) {
+    private func doExtract(names: [String]?, dest requested: String, isParent: Bool = true) {
         guard let info else { return }
+        let dest = info.extractionDestination(requested, isParent: isParent, names: names)
         Ops.extract(info: info, names: names, dest: dest, password: password, host: window) { [weak self] ok, pw in
             self?.password = pw ?? self?.password
             if ok { Ops.revealInFinder(dest) }
@@ -1312,6 +1313,11 @@ extension ArchiveWindowController: NSFilePromiseProviderDelegate {
             let destFolder = url.deletingLastPathComponent()
 
             // Oturum başına bir kez sor
+            if dragDecision == nil, info.selectionContainsZIPLinks(Self.paths(for: nodes)) {
+                dragDecision = false
+                Dialogs.error(P("Bağlantı içeren seçim", "Selection contains links"),
+                              P("Bağlantıları korumak için Klasöre Çıkart seçeneğini kullanın.", "Use Extract to Folder to preserve links."))
+            }
             if dragDecision == nil {
                 let list = nodes.prefix(6).map { $0.name }.joined(separator: ", ") + (nodes.count > 6 ? " …" : "")
                 let destName = destFolder.lastPathComponent

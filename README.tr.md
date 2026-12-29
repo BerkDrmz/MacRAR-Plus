@@ -1,5 +1,7 @@
 # MacRAR Plus
 
+**2.4.15** ile `node_modules/.bin` gibi göreli dosya bağlantıları içeren proje ZIP’lerini açabilirsiniz. Bağlantı hedeflerinin de seçime dahil olması için projeyi birlikte çıkartın. MacRAR Plus yeni bir klasör oluşturur ve varsa eski kopyayı korur. Finder ZIP’lerindeki gizli `._` dosyaları da artık doğrulanır. [Sürüm notları](docs/plus/2.4.15.tr.md)
+
 ## Finder performans karşılaştırması
 
 2.4.13 ölçümlerinde uygulama açıkken şifreli, sıkıştırılmış, dört parçalı RAR5 arşivlerinde elde edilen ortancalar aşağıdadır.
@@ -93,7 +95,9 @@ Sıkıştırma penceresi ilk olarak konum ve biçimi gösterir. Şifre için **�
 
 Çıkarma öncesi yollar, boyut bilgisi, hedef bağlantılar ve boş disk alanı kontrol edilir. Motor önce yeni bir geçici klasöre çıkarır. Başarılı işlemden sonra çıkarılan öğeler kontrol edilerek hedefe aktarılır. Motor hatası veya iptal, bu geçici çıkarma klasörünü temizler. Çok dosyalı aktarım başarısız olursa değişmemiş çıktılar geri alınır ve eski hedef kopyaları yerine konur. Dış düzenleme veya dosya sistemi hatası geri almayı engellerse kurtarma kopyaları korunur ve konumları bildirilir.
 
-Arşivdeki sembolik/sabit bağlantılar, özel dosyalar, mutlak yollar ve üst klasöre çıkan yollar bu sürümde reddedilir. Bağlantı içeren bazı uygulama/Unix paketleri bu yüzden açılamaz. Bu kontroller macOS sandbox yerine geçmez.
+Desteklenen sembolik bağlantıları içeren tek parçalı ZIP’ler salt okunur açılır. Bağlantı kaydı şifresiz olmalı ve aynı seçimdeki normal bir dosyayı göreli yolla doğrudan göstermelidir. MacRAR Plus önce dosyaları doğrular, ardından bağlantıları oluşturur. Bağlantı içeren seçimlerde **Buraya Çıkart** ve **Şuraya Çıkart** da arşiv adını taşıyan yeni bir klasör kullanır. Aynı ad doluysa klasör adına sayı eklenir. Sürükleyerek çıkartma ve yeniden sıkıştırma için bağlantı içermeyen öğeleri seçin.
+
+Hedef klasör dışına çıkan yollar, mutlak yollar, eksik hedefler, bağlantı zincirleri, klasör bağlantıları ve sabit bağlantılar desteklenmez. Bu kontroller macOS sandbox yerine geçmez.
 
 Arşive ekleme ve silme bir kopya üzerinde yapılır; motor başarılı olunca asıl arşiv değiştirilir. Büyük arşivler için aynı diskte kopyaya yetecek ek alan gerekir. Çok parçalı arşiv düzenleme sunulmaz.
 

@@ -1,5 +1,7 @@
 # MacRAR Plus
 
+**2.4.15** opens project ZIPs with relative file links such as `node_modules/.bin`. Extract the project together so each link has its target. MacRAR Plus uses a fresh folder and keeps any earlier copy intact. It also verifies hidden `._` files in Finder ZIPs. [Release notes in Turkish](docs/plus/2.4.15.tr.md)
+
 ## Finder performance comparison
 
 The following medians come from 2.4.13 tests with the app already open, using encrypted, compressed, four-part RAR5 archives.
@@ -64,7 +66,9 @@ open "build/MacRAR Plus.app"
 
 Apple Silicon, macOS 13+. The local build is ad-hoc signed, not Developer ID signed or notarized. `release.sh` requires your own Apple signing credentials. Bundled RAR creation follows RARLAB trial/license terms; ZIP, 7z and TAR use the free 7-Zip engine. Engine licenses and the source license ship in the application.
 
-Links, special files and unsafe paths are rejected. Archives containing Unix/app symlinks cannot be opened in this edition. Staged extraction keeps failed engine output private; failed multi-file transfers reclaim unchanged outputs and restore destination backups. If an external edit or filesystem error prevents rollback, recovery copies are retained and their location is reported. Archive modification needs disk space for a copy. Split archives are read-only. RAR4 creation is unavailable with the bundled RAR7 engine; RAR4 reading remains supported.
+Single-volume ZIPs with supported Unix symlinks open read-only. A selected link must be unencrypted and point directly to a regular file in the same selection using a relative path. Files are verified before links are recreated. Extract Here and Extract To keep selections containing links in a new archive-named folder, adding a number if needed. For drag and drop or repacking, choose ordinary files only. Absolute paths, escapes, dangling links, link chains, directory links and hard links remain unsupported.
+
+Staged extraction keeps failed engine output private. Failed multi-file transfers reclaim unchanged outputs and restore destination backups. If an external edit or filesystem error prevents rollback, recovery copies are retained and their location is reported. Archive modification needs disk space for a copy. Split archives are read-only. RAR4 creation is unavailable with the bundled RAR7 engine. RAR4 reading remains supported.
 
 ![MacRAR Plus](docs/plus/Workspace.png)
 

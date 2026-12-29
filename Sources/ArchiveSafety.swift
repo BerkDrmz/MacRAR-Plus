@@ -41,7 +41,7 @@ struct ArchiveSourceFiles {
     }
 }
 
-/// The engine writes only into a fresh staging folder. Links are deliberately refused.
+/// The engine must never create links, including in private staging.
 enum ArchiveSafety {
     static func relativePath(_ name: String) -> String {
         name.replacingOccurrences(of: "\\", with: "/").split(separator: "/")
@@ -60,6 +60,17 @@ enum ArchiveSafety {
         return path
     }
     static func validateEntries(_ entries: [ArchiveEntry]) throws {
+        try validateEntries(entries, allowZIPPlaceholders: false)
+    }
+
+    /// Only a verified standalone ZIP can reserve link names for later restoration.
+    /// Mutations, ordinary staging checks and every other format stay strict.
+    static func validateListing(_ info: ArchiveInfo) throws {
+        let zip = info.kind == .other && info.details == "zip" && info.revision?.parts.count == 1
+        try validateEntries(info.entries, allowZIPPlaceholders: zip)
+    }
+
+    private static func validateEntries(_ entries: [ArchiveEntry], allowZIPPlaceholders: Bool) throws {
         var total: Int64 = 0, packedTotal: Int64 = 0
         var paths = [String: Bool]()
         for e in entries {
@@ -73,7 +84,7 @@ enum ArchiveSafety {
             guard !relativePath(e.name).isEmpty || e.isDirectory else {
                 throw ArchiveSafetyError(message: P("Güvenli olmayan arşiv yolu: ", "Unsafe archive path: ") + e.name)
             }
-            guard e.linkTarget == nil, !e.attributes.contains("lrwx"), !e.attributes.hasPrefix("l") else {
+            guard !e.isArchiveLink || (allowZIPPlaceholders && e.isZIPLinkPlaceholder) else {
                 throw ArchiveSafetyError(message: P("Bağlantı içeren arşivler güvenli çıkarma modunda desteklenmiyor: ", "Archives containing links are not supported in safe extraction mode: ") + e.name)
             }
             guard e.size >= 0, e.packedSize >= 0, !total.addingReportingOverflow(e.size).overflow, !packedTotal.addingReportingOverflow(e.packedSize).overflow else {
@@ -243,25 +254,14 @@ enum ArchiveSafety {
 
     static func validateExtracted(_ folder: URL, entries: [ArchiveEntry]) throws {
         try validateEntries(entries)
-        try validateStaging(folder)
-        let expected = Set(entries.filter { !$0.isDirectory }.map { relativePath($0.name) })
-        var actual = Set<String>()
-        let canonical = folder.resolvingSymlinksInPath()
-        let basePath = normalizedSystemPath(canonical.path)
-        var traversalError: Error?
-        if let iterator = FileManager.default.enumerator(at: canonical, includingPropertiesForKeys: [.isRegularFileKey], errorHandler: { _, error in traversalError = error; return false }) {
-            for case let file as URL in iterator where (try file.resourceValues(forKeys: [.isRegularFileKey])).isRegularFile == true {
-                let filePath = normalizedSystemPath(file.path)
-                guard filePath.hasPrefix(basePath + "/") else { throw ArchiveSafetyError(message: P("Geçici dosya yolu doğrulanamadı.", "Could not verify the temporary file path.")) }
-                actual.insert(String(filePath.dropFirst(basePath.count + 1)))
-            }
+        var expected = [String: Int64]()
+        for entry in entries where !entry.isDirectory { expected[relativePath(entry.name)] = entry.size }
+        let mismatch = ArchiveSafetyError(message: P("Çıkarılan dosyalar seçilen listeyle eşleşmiyor; hedef korunuyor.", "Extracted files do not match the selection; destination is preserved."))
+        try inspectStaging(folder) { name, size in
+            guard let listed = expected.removeValue(forKey: name) else { throw mismatch }
+            guard listed == size else { throw ArchiveSafetyError(message: P("Çıkarılan dosya boyutu eşleşmiyor: ", "Extracted file size mismatch: ") + name) }
         }
-        if let traversalError { throw traversalError }
-        guard expected == actual else { throw ArchiveSafetyError(message: P("Çıkarılan dosyalar seçilen listeyle eşleşmiyor; hedef korunuyor.", "Extracted files do not match the selection; destination is preserved.")) }
-        for entry in entries where !entry.isDirectory {
-            let attrs = try FileManager.default.attributesOfItem(atPath: folder.appendingPathComponent(entry.name).path)
-            guard (attrs[.size] as? NSNumber)?.int64Value == entry.size else { throw ArchiveSafetyError(message: P("Çıkarılan dosya boyutu eşleşmiyor: ", "Extracted file size mismatch: ") + entry.name) }
-        }
+        guard expected.isEmpty else { throw mismatch }
     }
 
     static func publishNewFolder(_ stage: URL, to destination: URL, token: TaskCancellation) throws {
@@ -324,18 +324,53 @@ enum ArchiveSafety {
         if values.isDirectory == true { try validateStaging(url) }
     }
 
-    static func validateStaging(_ folder: URL) throws {
-        var traversalError: Error?
-        guard let enumerator = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.isSymbolicLinkKey, .isRegularFileKey, .isDirectoryKey], options: [], errorHandler: { _, error in traversalError = error; return false }) else {
-            throw ArchiveSafetyError(message: P("Geçici klasör okunamadı.", "Could not read the staging folder."))
+    /// FileManager's directory APIs hide ._ entries on macOS. Validation,
+    /// transfer and rollback must see the same complete set of on-disk names.
+    static func directoryChildren(_ folder: URL) throws -> [URL] {
+        let fd = folder.withUnsafeFileSystemRepresentation { path in
+            path.map { Darwin.open($0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) } ?? -1
         }
-        for case let url as URL in enumerator {
-            let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .isDirectoryKey])
-            guard values.isSymbolicLink != true, values.isRegularFile == true || values.isDirectory == true else {
-                throw ArchiveSafetyError(message: P("Çıkarılan bağlantı veya özel dosya engellendi: ", "An extracted link or special file was blocked: ") + url.lastPathComponent)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard let stream = fdopendir(fd) else {
+            let error = errno
+            Darwin.close(fd)
+            throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO)
+        }
+        defer { closedir(stream) }
+        var children = [URL]()
+        while true {
+            errno = 0
+            guard let entry = readdir(stream) else {
+                guard errno == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                return children
+            }
+            let length = Int(entry.pointee.d_namlen)
+            let name = withUnsafeBytes(of: &entry.pointee.d_name) { String(bytes: $0.prefix(length), encoding: .utf8) }
+            guard let name else { throw CocoaError(.fileReadInvalidFileName) }
+            if name != "." && name != ".." {
+                children.append(folder.appendingPathComponent(name, isDirectory: false))
             }
         }
-        if let traversalError { throw traversalError }
+    }
+
+    private static func inspectStaging(_ folder: URL, file: (String, Int64) throws -> Void) throws {
+        var pending = [(folder, "")]
+        while let (parent, prefix) = pending.popLast() {
+            for url in try directoryChildren(parent) {
+                let status = try fileStatusWithoutFollowingLinks(url)
+                let name = prefix + url.lastPathComponent
+                switch status.st_mode & S_IFMT {
+                case S_IFDIR: pending.append((url, name + "/"))
+                case S_IFREG where status.st_nlink == 1: try file(name, status.st_size)
+                default:
+                    throw ArchiveSafetyError(message: P("Çıkarılan bağlantı veya özel dosya engellendi: ", "An extracted link or special file was blocked: ") + name)
+                }
+            }
+        }
+    }
+
+    static func validateStaging(_ folder: URL) throws {
+        try inspectStaging(folder) { _, _ in }
     }
 
     /// Merge regular files only after the complete engine operation and validation succeed.
@@ -351,12 +386,12 @@ enum ArchiveSafety {
             if cancelled() { throw CocoaError(.userCancelled) }
             reserved.insert(key(dest))
             if isDirectoryPath(src.path) {
-                for child in try fm.contentsOfDirectory(at: src, includingPropertiesForKeys: nil) {
+                for child in try directoryChildren(src) {
                     try reserve(child, dest.appendingPathComponent(child.lastPathComponent))
                 }
             }
         }
-        let children = try fm.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil)
+        let children = try directoryChildren(staging)
         for child in children { try reserve(child, destination.appendingPathComponent(child.lastPathComponent)) }
         var plan: [(source: URL, target: URL, existed: Bool)] = []
         func prepare(_ src: URL, _ dest: URL) throws {
@@ -368,7 +403,7 @@ enum ArchiveSafety {
             let policy = policies[relative] ?? (skip ? .skip : rename ? .rename : .overwrite)
             if policy == .skip, fm.fileExists(atPath: dest.path) { return }
             if isDir, isDirectoryPath(dest.path), policy != .rename {
-                for child in try fm.contentsOfDirectory(at: src, includingPropertiesForKeys: nil) { try prepare(child, dest.appendingPathComponent(child.lastPathComponent)) }
+                for child in try directoryChildren(src) { try prepare(child, dest.appendingPathComponent(child.lastPathComponent)) }
             } else {
                 if requireCollisionDecision, policy == .overwrite, fm.fileExists(atPath: dest.path), policies[relative] == nil {
                     throw ArchiveSafetyError(message: P("Hedefte işlem sırasında yeni bir dosya oluştu; dosya korundu. Yeniden deneyin.", "A new destination file appeared during processing; it was preserved. Try again."))
